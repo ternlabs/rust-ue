@@ -1,0 +1,28 @@
+rust-ue
+Copyright (C) 2026 Tern Labs
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License as published by the
+Free Software Foundation, version 3 only (SPDX: AGPL-3.0-only). The full
+text is in LICENSE.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+for more details.
+
+Tern Labs also offers this software under other terms; contact Tern Labs
+through ternlabs.io.
+
+Third-party text, not covered by the above:
+
+- src/rrc/nr-rrc.asn: the ASN.1 module of 3GPP TS 38.331 V15.30.0,
+  (C) 3GPP Organizational Partners (ARIB, ATIS, CCSA, ETSI, TSDSI, TTA, TTC),
+  extracted by scripts/spec_asn1.py. The build embeds it in the binaries
+  (include_str!). It is not covered by the AGPL and keeps its own terms:
+  copyright of the 3GPP Organizational Partners. 3GPP allows using the
+  code in its specifications to design products; it is included here, as
+  in other open-source protocol tools, so the UE can decode RRC messages.
+  It is reproduced unmodified apart from the extraction: only the
+  ASN1START/ASN1STOP text of the NR-RRC-Definitions module, with tabs
+  turned into spaces and typographic dashes and spaces into plain ASCII.

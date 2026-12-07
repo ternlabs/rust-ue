@@ -1,0 +1,127 @@
+# One cell, one core, one rust-ue: the smallest live setup.
+#
+#   mongo  the core's subscriber database (official mongo image), one test subscriber
+#   5gc    Open5GS 5G core, from the Open5GS project's Ubuntu packages (open5gs/)
+#   gnb    the ocudu gNB with its ZMQ RF driver, built from ocudu's source (gnb/)
+#   ue     rust-ue, built from this repo
+#
+#   docker compose -f demo/compose.yml up --build -d   # first build: the gNB compiles
+#   docker logs -f demo-ue | grep -E '^(nas|tun) '      # wait for "tun up ... addr=10.45.0.2"
+#   docker exec demo-5gc ping -c 3 10.45.0.2            # core -> UE, over the air
+#   docker run --rm --network container:demo-ue busybox ping -c 3 10.45.0.1   # UE -> core
+#   docker compose -f demo/compose.yml down -v
+#
+# The UE image has no shell or ping; the last ping borrows the UE's network.
+# No broker: the UE talks to the gNB's ZMQ RF ports directly (DL from the gNB's
+# tx_port, the gNB's rx_port connects to the UE's UL server). The UE starts
+# first, so its UL server is up before the gNB streams.
+# The subscriber, keys included, is an invented test value (mongo-init/): never
+# put a real SIM's keys here.
+
+name: rust-ue-demo
+
+services:
+  mongo:
+    container_name: demo-mongo
+    image: mongo:8
+    volumes:
+      - ./mongo-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.getSiblingDB('open5gs').subscribers.countDocuments()"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    networks:
+      ran:
+        ipv4_address: 10.53.1.5
+
+  5gc:
+    container_name: demo-5gc
+    build: open5gs
+    image: rust-ue-demo-5gc
+    environment:
+      CORE_ADDR: 10.53.1.2
+      DB_URI: mongodb://10.53.1.5/open5gs
+    cap_add: [NET_ADMIN]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    healthcheck:   # the AMF's NGAP port is listening
+      test: ["CMD-SHELL", "ss -Hln --sctp | grep -q ':38412'"]
+      interval: 3s
+      timeout: 2s
+      retries: 40
+    depends_on:
+      mongo:
+        condition: service_healthy
+    networks:
+      ran:
+        ipv4_address: 10.53.1.2
+
+  ue:
+    container_name: demo-ue
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: rust-ue:latest
+    entrypoint: ["/usr/local/bin/rue-sniff"]
+    command:
+      - --dl
+      - tcp://10.53.1.3:2000
+      - --ul-bind
+      - tcp://0.0.0.0:2001
+      - --ms
+      - "${RUE_MS:-3600000}"
+      - --give-up-ms
+      - "120000"
+      - --attach
+      - --prach-start-ms
+      - "2000"
+      - --msin
+      - "0000000042"
+      - --k
+      - 000102030405060708090a0b0c0d0e0f
+      - --op
+      - f0e0d0c0b0a090807060504030201000
+      - --dnn
+      - internet
+      - --tun
+      - rue0
+      - --tun-route
+      - 10.45.0.0/16
+      - --recover
+    user: "0:0"
+    cap_add: [NET_ADMIN]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    depends_on:
+      5gc:
+        condition: service_healthy
+    networks:
+      ran:
+        ipv4_address: 10.53.1.4
+
+  gnb:
+    container_name: demo-gnb
+    build:
+      context: gnb
+      args:
+        NUM_JOBS: ${NUM_JOBS:-}
+    image: rust-ue-demo-gnb
+    command: ["-c", "/conf/gnb.yml"]
+    cap_add: [SYS_NICE]
+    volumes:
+      - ./gnb.yml:/conf/gnb.yml:ro
+    depends_on:
+      5gc:
+        condition: service_healthy
+      ue:
+        condition: service_started
+    networks:
+      ran:
+        ipv4_address: 10.53.1.3
+
+networks:
+  ran:
+    ipam:
+      config:
+        - subnet: 10.53.1.0/24

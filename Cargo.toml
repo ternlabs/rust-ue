@@ -1,0 +1,41 @@
+[package]
+name = "rust-ue"
+version = "0.1.0"
+edition = "2021"
+description = "A 5G NR SA UE written from the 3GPP specifications (ZMQ RF first)"
+license = "AGPL-3.0-only"
+publish = false
+
+# No third-party crates so far. Any added must pass scripts/licence_check.py.
+[dependencies]
+
+[lib]
+name = "rue"
+
+[[bin]]
+name = "rue-capture"
+path = "src/bin/rue-capture.rs"
+
+[[bin]]
+name = "rue-replay"
+path = "src/bin/rue-replay.rs"
+
+[[bin]]
+name = "rue-cellsearch"
+path = "src/bin/rue-cellsearch.rs"
+
+[[bin]]
+name = "rue-sib1"
+path = "src/bin/rue-sib1.rs"
+
+[[bin]]
+name = "rue-sniff"
+path = "src/bin/rue-sniff.rs"
+
+[[bin]]
+name = "rue-bler"
+path = "src/bin/rue-bler.rs"
+
+[profile.release]
+opt-level = 3
+debug = 1          # symbols for perf; costs nothing at run time

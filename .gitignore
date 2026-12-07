@@ -1,0 +1,4 @@
+/target/
+# captures never go in git (92 MB per second of radio)
+*.cf32
+/captures/
