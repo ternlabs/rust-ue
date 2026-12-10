@@ -4,7 +4,7 @@
 //! Pass 1 SC-decodes every candidate. Pass 2 list-decodes, best DM-RS
 //! first and at most `list_budget` of them, the candidates that failed the
 //! caller's CRC check but whose DM-RS says a PDCCH is there
-//! (`LIST_MIN_CORR`), unless they share a CCE with a DCI already found: a
+//! (`list_gate`), unless they share a CCE with a DCI already found: a
 //! candidate overlapping a sent PDCCH has its DM-RS too.
 //!
 //! What a slot's candidates share is computed once per slot (the DM-RS
@@ -12,7 +12,7 @@
 //! sequences); the work buffers are kept across slots.
 
 use super::{
-    dci_code, descramble, scrambling, Accept, CandScratch, Coreset, CoresetGrid, SlotRef, LIST, LIST_MIN_CORR,
+    dci_code, descramble, list_gate, scrambling, Accept, BundleCache, CandScratch, Coreset, CoresetGrid, SlotRef, LIST,
 };
 use crate::phy::polar::PolarCode;
 
@@ -48,6 +48,25 @@ pub struct Counts {
     pub gated: u64,
     /// candidates outside the received grid
     pub short: u64,
+    /// per aggregation level (index log2 AL, 1 to 16): candidates, the ones
+    /// SC could not decode that passed the list-decode gate, those of them
+    /// skipped for overlapping a DCI found, and list decodes accepted
+    pub by_al: [AlCounts; 5],
+}
+
+/// One aggregation level's share of `Counts`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AlCounts {
+    pub cands: u64,
+    pub pass: u64,
+    pub busy: u64,
+    pub list_ok: u64,
+}
+
+/// `Counts::by_al` index of an aggregation level (AL 32 and above share
+/// the last).
+pub fn al_index(al: usize) -> usize {
+    (al.max(1).trailing_zeros() as usize).min(4)
 }
 
 pub struct Search {
@@ -56,10 +75,16 @@ pub struct Search {
     /// The energy gate: candidates whose DM-RS correlation is below it are
     /// not polar-decoded. None (the default) decodes every candidate.
     pub min_corr: Option<f32>,
+    /// A fixed list-decode gate in place of `list_gate` (offline
+    /// measurements set 0 to list-decode every candidate). None, the
+    /// default, uses `list_gate` for the candidate's shape.
+    pub list_min_corr: Option<f32>,
     pub counts: Counts,
     codes: Vec<((usize, usize), PolarCode)>,
     scr: Vec<((u16, usize), Vec<u8>)>,
     refs: Vec<SlotRef>,
+    /// per grid, its bundles' estimates this slot
+    caches: Vec<BundleCache>,
     sc: CandScratch,
     hits: Vec<Hit>,
     n_hits: usize,
@@ -73,10 +98,12 @@ impl Search {
         Search {
             list_budget,
             min_corr: None,
+            list_min_corr: None,
             counts: Counts::default(),
             codes: Vec::new(),
             scr: Vec::new(),
             refs: Vec::new(),
+            caches: Vec::new(),
             sc: CandScratch::default(),
             hits: Vec::new(),
             n_hits: 0,
@@ -121,13 +148,18 @@ impl Search {
         self.pending.clear();
         self.refs.clear();
         self.refs.extend(css.iter().zip(grids).map(|(cs, g)| SlotRef::new(cs, slot, g.grid.len())));
+        if self.caches.len() < grids.len() {
+            self.caches.resize_with(grids.len(), BundleCache::default);
+        }
+        self.caches.iter_mut().for_each(BundleCache::clear);
         let mut n_llr = 0;
         for &(k, al, cce0) in cands {
             self.counts.cands += 1;
+            self.counts.by_al[al_index(al)].cands += 1;
             let (cs, g) = (css[k], &grids[k]);
             let ci = self.code(a_bits, al);
             let e = self.codes[ci].1.e;
-            let Some(corr) = g.llrs(cs, &self.refs[k], al, cce0, e, &mut self.sc) else {
+            let Some(corr) = g.llrs(cs, &self.refs[k], al, cce0, e, &mut self.sc, &mut self.caches[k]) else {
                 self.counts.short += 1;
                 continue;
             };
@@ -145,13 +177,14 @@ impl Search {
             self.counts.sc += 1;
             (h.cs, h.al, h.cce0, h.corr, h.snr_db) = (k, al, cce0, corr, self.sc.snr_db);
             h.ok = accept(&h.bits);
-            if !h.ok && corr >= LIST_MIN_CORR {
+            if !h.ok && corr >= self.list_min_corr.unwrap_or_else(|| list_gate(al, cs.n_sym)) {
                 if n_llr == self.llrs.len() {
                     self.llrs.push(Vec::new());
                 }
                 self.llrs[n_llr].clear();
                 self.llrs[n_llr].extend_from_slice(&self.sc.llr);
                 self.pending.push((corr, self.n_hits, n_llr));
+                self.counts.by_al[al_index(al)].pass += 1;
                 n_llr += 1;
             }
             self.n_hits += 1;
@@ -167,6 +200,7 @@ impl Search {
                 .any(|h| h.cs == k && h.ok && cce0 < h.cce0 + h.al && h.cce0 < cce0 + al);
             if busy {
                 self.counts.busy += 1;
+                self.counts.by_al[al_index(al)].busy += 1;
                 continue;
             }
             let ci = self.code(a_bits, al);
@@ -174,6 +208,7 @@ impl Search {
             if let Some(b) = self.codes[ci].1.decode_list(&self.llrs[li], LIST, accept) {
                 if accept(&b) {
                     self.counts.list_ok += 1;
+                    self.counts.by_al[al_index(al)].list_ok += 1;
                     let h = &mut self.hits[i];
                     h.bits = b;
                     h.ok = true;
@@ -224,6 +259,16 @@ mod tests {
         }
         assert!(hits[0].ok && crc_rnti(&hits[0].bits) == Some(rnti));
         assert_eq!(s.counts.sc, 3);
+        // per aggregation level: two AL4 candidates, one AL8; the levels add
+        // up to the totals
+        let n = s.counts;
+        assert_eq!((n.by_al[2].cands, n.by_al[3].cands), (2, 1));
+        let sum = |f: fn(&AlCounts) -> u64| n.by_al.iter().map(f).sum::<u64>();
+        assert_eq!(sum(|x| x.cands), n.cands);
+        assert_eq!(sum(|x| x.busy), n.busy);
+        assert_eq!(sum(|x| x.list_ok), n.list_ok);
+        assert_eq!(sum(|x| x.pass), n.list + n.busy + n.over_budget);
+        assert_eq!((al_index(1), al_index(16), al_index(32)), (0, 4, 4));
         // a second slot reuses the buffers and gives the same
         let first: Vec<Vec<u8>> = s.hits[..3].iter().map(|h| h.bits.clone()).collect();
         let again: Vec<Vec<u8>> = s.run(&[g], &[&c], 3, &cands, a, &accept).iter().map(|h| h.bits.clone()).collect();

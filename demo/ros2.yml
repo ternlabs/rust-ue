@@ -1,0 +1,36 @@
+# ROS 2 over rust-ue: stock ROS 2 demo nodes talk through one rust-ue phone.
+# Layered on compose.yml; nothing else changes.
+#
+#   ros-ue    shares the UE's network: talker and a synthetic camera
+#             (cam2image) publish uplink, a listener hears the downlink
+#   ros-core  shares the core's network (the UPF's side of the session):
+#             listener for the uplink, talker for the downlink
+#
+#   docker compose -f demo/compose.yml -f demo/ros2.yml up --build -d
+#   docker logs -f demo-ros-core       # "I heard: [Hello World: n]", from the UE
+#   docker logs -f demo-ros-ue         # the downlink talker, heard by the UE side
+#   demo/ros2-check.sh                 # the whole run with numbered verdicts
+#
+# DDS is pinned to the session addresses (ros2/fastdds.xml.in), so every
+# ROS 2 packet crosses the emulated air interface.
+
+services:
+  ros-ue:
+    container_name: demo-ros-ue
+    build: ros2
+    image: rust-ue-demo-ros2
+    environment: {ROLE: ue, SELF: 10.45.0.2, PEER: 10.45.0.1}
+    network_mode: service:ue
+    depends_on:
+      ue:
+        condition: service_started
+
+  ros-core:
+    container_name: demo-ros-core
+    build: ros2
+    image: rust-ue-demo-ros2
+    environment: {ROLE: core, SELF: 10.45.0.1, PEER: 10.45.0.2}
+    network_mode: service:5gc
+    depends_on:
+      5gc:
+        condition: service_healthy

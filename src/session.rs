@@ -7,8 +7,9 @@
 //! session starts over with a new random access in one step,
 //! `reset_for_recovery`, so no piece of the old connection is left behind.
 //! The failure causes are those of TS 38.331: RRCRelease (§5.3.8), RLC
-//! max retransmissions (§5.3.10.3), contention resolution lost (TS 38.321
-//! §5.1.5), T300 (§5.3.3.7) and T310 (§5.3.10.3).
+//! max retransmissions (§5.3.10.3), contention resolution lost or not
+//! received before ra-ContentionResolutionTimer ran out (TS 38.321 §5.1.5),
+//! T300 (§5.3.3.7) and T310 (§5.3.10.3).
 
 use crate::attach::{Attach, Common};
 use crate::mac::harq::DlProc;
@@ -20,6 +21,8 @@ use std::collections::BTreeMap;
 
 /// T300 when SIB1 gives none, in slots (ms at 15 kHz)
 const T300_DEFAULT: u32 = 1000;
+/// ra-ContentionResolutionTimer without a cell (SIB1 always gives one)
+const CONRES_TIMER_DEFAULT: u32 = 64;
 
 /// Why a session starts over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,11 +74,20 @@ impl Session {
     pub fn failed(&mut self, now: u32) -> Option<Cause> {
         let x = self.att.as_ref()?;
         let t300 = self.cell.as_ref().and_then(|c| c.t300).unwrap_or(T300_DEFAULT);
+        let conres_timer = self.cell.as_ref().map_or(CONRES_TIMER_DEFAULT, |c| c.ra_conres_timer);
         if self.conn.released {
             Some(Cause::RrcRelease)
-        } else if x.rlc.failed || x.drb.as_ref().is_some_and(|b| b.rlc.failed) {
+        } else if x.rlc.failed
+            || x.srb2.as_ref().is_some_and(|b| b.rlc.failed)
+            || x.drb.as_ref().is_some_and(|b| b.rlc.failed)
+        {
             Some(Cause::RlcMaxNumRetx)
         } else if x.lost {
+            Some(Cause::ContentionLost)
+        } else if x.conres.is_none() && x.msg3_last.is_some_and(|m| now > m + conres_timer) {
+            // §5.1.5: the timer starts after the Msg3 slot and restarts at
+            // each HARQ retransmission; running out without a Contention
+            // Resolution is a failed attempt, as a lost one is
             Some(Cause::ContentionLost)
         } else if x.setup.is_none() && x.msg3_slot.is_some_and(|m| now >= m + t300) {
             Some(Cause::T300Expiry)
@@ -120,6 +132,12 @@ mod tests {
         s.att = Some(attach(1));
         assert_eq!(s.failed(5000), None);
         s.att.as_mut().unwrap().msg3_slot = Some(100);
+        s.att.as_mut().unwrap().msg3_last = Some(100);
+        assert_eq!(s.failed(164), None, "ra-ContentionResolutionTimer runs");
+        assert_eq!(s.failed(165), Some(Cause::ContentionLost), "no Contention Resolution in 64 subframes");
+        s.att.as_mut().unwrap().msg3_last = Some(140); // a Msg3 retransmission restarts it
+        assert_eq!(s.failed(204), None);
+        s.att.as_mut().unwrap().conres = Some(110);
         assert_eq!(s.failed(1099), None);
         assert_eq!(s.failed(1100), Some(Cause::T300Expiry));
         s.att.as_mut().unwrap().lost = true;

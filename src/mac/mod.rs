@@ -249,6 +249,24 @@ mod tests {
     }
 
     #[test]
+    fn two_ues_in_one_rar() {
+        // another UE's RAR first (E set), ours (RAPID 41) second: both
+        // parse, each with its own TC-RNTI, and ours is found by RAPID
+        // (TS 38.321 §5.1.4, §6.1.5)
+        let sub = |rapid: u8, tc: u16, more: bool| {
+            let v: u64 = (2u64 << 43) | tc as u64;
+            let mut p = vec![if more { 0x80 } else { 0 } | 0x40 | rapid];
+            p.extend((0..7).rev().map(|k| (v >> (8 * k)) as u8));
+            p
+        };
+        let mut p = sub(5, 0x4601, true);
+        p.extend(sub(41, 0x4602, false));
+        let r = parse_rar(&p, &[]).unwrap();
+        assert_eq!(r.rars.iter().map(|x| (x.rapid, x.tc_rnti)).collect::<Vec<_>>(), [(5, 0x4601), (41, 0x4602)]);
+        assert_eq!(r.rars.iter().find(|x| x.rapid == 41).map(|x| x.tc_rnti), Some(0x4602));
+    }
+
+    #[test]
     fn grant_fdra_truncation() {
         let g = RarGrant { hopping: 0, fdra: 0x3fff, tdra: 0, mcs: 0, tpc: 0, csi: 0 };
         assert_eq!(g.fdra_for(52), 0x7ff);

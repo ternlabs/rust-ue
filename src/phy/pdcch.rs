@@ -300,7 +300,8 @@ pub struct Found {
     pub al: usize,
     pub cce0: usize,
     pub bits: Vec<u8>,
-    /// coherent DM-RS energy / total DM-RS energy over the candidate's bundles (1 = clean)
+    /// coherent DM-RS energy (the CORESET's phase slope taken out) / total
+    /// DM-RS energy over the candidate's bundles (1 = clean)
     pub dmrs_corr: f32,
     pub snr_db: f32,
 }
@@ -341,15 +342,16 @@ impl CoresetGrid {
     /// CRC check on payload + 24 parity bits: SC first, and when SC's
     /// result fails it,
     /// a CRC-aided list decode of `LIST` paths if the DM-RS correlation
-    /// reaches `LIST_MIN_CORR`. `bits` is the accepted
+    /// reaches `list_gate`. `bits` is the accepted
     /// decode, else SC's (which the caller's CRC check then rejects).
     /// None when the grid is short.
     ///
-    /// The channel estimate fits one straight line h(k) = a + b k to all
-    /// DM-RS of a REG bundle, every symbol of it: the UE may assume one
-    /// precoder per bundle (TS 38.211 §7.3.2.2), and the line follows a
-    /// small timing offset's phase slope. The SNR is the fit's power over
-    /// the fit's residual.
+    /// The channel estimate is one complex gain per REG bundle, over all
+    /// DM-RS of the bundle, every symbol of it (the UE may assume one
+    /// precoder per bundle, TS 38.211 §7.3.2.2), times one phase slope
+    /// across subcarriers for the whole CORESET: a timing offset is the
+    /// same for every bundle (`common_slope`). The SNR is the fit's power
+    /// over the fit's residual.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_candidate(
         &self,
@@ -364,10 +366,12 @@ impl CoresetGrid {
     ) -> (Option<Found>, f32) {
         let r = SlotRef::new(cs, slot, self.grid.len());
         let mut sc = CandScratch::default();
-        let Some(dmrs_corr) = self.llrs(cs, &r, al, cce0, code.e, &mut sc) else { return (None, sc.dmrs_corr) };
+        let Some(dmrs_corr) = self.llrs(cs, &r, al, cce0, code.e, &mut sc, &mut BundleCache::default()) else {
+            return (None, sc.dmrs_corr);
+        };
         descramble(&mut sc.llr, &scrambling(n_rnti, n_id, code.e));
         let mut bits = code.decode(&sc.llr);
-        if let Some(accept) = accept.filter(|a| !a(&bits) && dmrs_corr >= LIST_MIN_CORR) {
+        if let Some(accept) = accept.filter(|a| !a(&bits) && dmrs_corr >= list_gate(al, cs.n_sym)) {
             if let Some(b) = code.decode_list(&sc.llr, LIST, accept) {
                 bits = b;
             }
@@ -377,14 +381,17 @@ impl CoresetGrid {
 
     /// One candidate's DM-RS fit and its normalised LLRs (still scrambled)
     /// into `sc`. The DM-RS correlation, or None when the grid is short
-    /// (`sc.dmrs_corr` holds it then).
+    /// (`sc.dmrs_corr` holds it then). Bundles already in `cache` (this
+    /// grid, this slot) are not estimated again.
     ///
-    /// The channel estimate fits one straight line h(k) = a + b k to all
-    /// DM-RS of a REG bundle, every symbol of it: the UE may assume one
-    /// precoder per bundle (TS 38.211 §7.3.2.2), and the line follows a
-    /// small timing offset's phase slope. The SNR is the fit's power over
-    /// the fit's residual.
-    pub fn llrs(
+    /// The channel estimate is one complex gain per REG bundle, over all
+    /// DM-RS of the bundle, every symbol of it (the UE may assume one
+    /// precoder per bundle, TS 38.211 §7.3.2.2), times one phase slope
+    /// across subcarriers for the whole CORESET: a timing offset is the
+    /// same for every bundle (`common_slope`). The SNR is the fit's power
+    /// over the fit's residual.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn llrs(
         &self,
         cs: &Coreset,
         r: &SlotRef,
@@ -392,58 +399,28 @@ impl CoresetGrid {
         cce0: usize,
         e: usize,
         sc: &mut CandScratch,
+        cache: &mut BundleCache,
     ) -> Option<f32> {
         cs.candidate_bundles_into(cce0, al, &mut sc.bundles);
-        let bundles = &sc.bundles;
+        sc.at.clear();
         let (mut coh, mut tot, mut sig, mut noise) = (0f32, 0f32, 0f32, 0f32);
-        // the DM-RS of each bundle, all symbols: (k, y r*)
-        if sc.pil.len() < bundles.len() {
-            sc.pil.resize_with(bundles.len(), Vec::new);
-        }
-        sc.pil.iter_mut().for_each(Vec::clear);
-        for (li, row) in self.grid.iter().enumerate() {
-            let r = &r.rows[li];
-            for (bi, &b) in bundles.iter().enumerate() {
-                let mut acc = C32::ZERO;
-                let mut n = 0;
-                for rb in cs.bundle_rbs(b) {
-                    for kp in 0..3 {
-                        let k = 12 * rb + 4 * kp + 1;
-                        let v = row[k].mul_conj(r[3 * (cs.dmrs_rb0 + rb) + kp]);
-                        acc += v;
-                        tot += row[k].norm_sqr();
-                        sc.pil[bi].push((k, v));
-                        n += 1;
-                    }
-                }
-                coh += acc.norm_sqr() / n as f32;
-            }
-        }
-        sc.fits.clear();
-        for p in &sc.pil[..bundles.len()] {
-            let f = Line::fit(p);
-            let res: f32 = p.iter().map(|&(k, v)| (v - f.at(k)).norm_sqr()).sum();
-            sig += p.iter().map(|&(k, _)| f.at(k).norm_sqr()).sum::<f32>();
-            // two complex parameters fitted
-            noise += res * p.len() as f32 / (p.len() as f32 - 2.0).max(1.0);
-            sc.fits.push(f);
+        for &b in &sc.bundles {
+            let i = cache.get(self, cs, r, b, &mut sc.pil);
+            let x = &cache.est[i];
+            coh += x.coh;
+            tot += x.tot;
+            sig += x.sig;
+            noise += x.noise;
+            sc.at.push(i);
         }
         // per symbol, bundles in increasing frequency: that visits k
         // first, then l, which is the mapping order of 7.3.2.5.
         sc.llr.clear();
-        for row in &self.grid {
-            for (bi, &b) in bundles.iter().enumerate() {
-                for rb in cs.bundle_rbs(b) {
-                    for kk in 0..12 {
-                        if is_dmrs(kk) {
-                            continue;
-                        }
-                        let k = 12 * rb + kk;
-                        let z = row[k].mul_conj(sc.fits[bi].at(k));
-                        sc.llr.push(z.re);
-                        sc.llr.push(z.im);
-                    }
-                }
+        for li in 0..self.grid.len() {
+            for &i in &sc.at {
+                let z = &cache.est[i].z;
+                let seg = z.len() / self.grid.len();
+                sc.llr.extend_from_slice(&z[li * seg..(li + 1) * seg]);
             }
         }
         let dmrs_corr = if tot > 0.0 { coh / tot } else { 0.0 };
@@ -452,11 +429,194 @@ impl CoresetGrid {
         if sc.llr.len() != e {
             return None;
         }
-        let mean = sc.llr.iter().map(|v| v.abs()).sum::<f32>() / sc.llr.len() as f32;
+        // eight partial sums, so the sum runs in vector instructions
+        let mut part = [0f32; 8];
+        for c in sc.llr.chunks(8) {
+            for (p, v) in part.iter_mut().zip(c) {
+                *p += v.abs();
+            }
+        }
+        let mean = part.iter().sum::<f32>() / sc.llr.len() as f32;
         if mean > 0.0 {
             sc.llr.iter_mut().for_each(|v| *v /= mean);
         }
         Some(dmrs_corr)
+    }
+
+    /// Bundle `b`'s DM-RS, all symbols, into `pil` as (k, y r*).
+    fn bundle_pilots(&self, cs: &Coreset, r: &SlotRef, b: usize, pil: &mut Vec<(usize, C32)>) {
+        pil.clear();
+        for (li, row) in self.grid.iter().enumerate() {
+            let r = &r.rows[li];
+            for rb in cs.bundle_rbs(b) {
+                for kp in 0..3 {
+                    let k = 12 * rb + 4 * kp + 1;
+                    pil.push((k, row[k].mul_conj(r[3 * (cs.dmrs_rb0 + rb) + kp])));
+                }
+            }
+        }
+    }
+
+    /// The CORESET's phase slope across subcarriers (radians per
+    /// subcarrier), from a timing offset: the slope on a grid of
+    /// `SLOPE_STEPS` steps in +-`SLOPE_MAX` that gives the most DM-RS energy
+    /// summed over every bundle after one gain per bundle, refined by a
+    /// parabola through the best step and its neighbours. Bundles with no
+    /// PDCCH add noise that does not depend on the slope.
+    /// `rot` keeps e^(-j theta (k - k_mid)) per slope and per pilot of a
+    /// bundle between calls: every bundle has its pilots at the same places
+    /// from its first RB, so the table depends on the CORESET's shape only.
+    fn common_slope(&self, cs: &Coreset, r: &SlotRef, pil: &mut Vec<(usize, C32)>, rot: &mut SlopeTable) -> f32 {
+        let n = 2 * SLOPE_STEPS + 1;
+        let step = SLOPE_MAX / SLOPE_STEPS as f32;
+        let mut score = [0f32; 2 * SLOPE_STEPS + 1];
+        for b in 0..cs.n_cce() {
+            self.bundle_pilots(cs, r, b, pil);
+            let m = pil.len();
+            if rot.n_sym != cs.n_sym || rot.w.len() != n * m {
+                let k0 = pil.first().map_or(0, |p| p.0);
+                let mid = pil.iter().map(|p| p.0 - k0).max().unwrap_or(0) as f64 / 2.0;
+                rot.w.clear();
+                for i in 0..n {
+                    let th = (i as f64 - SLOPE_STEPS as f64) * step as f64;
+                    rot.w.extend(pil.iter().map(|p| C32::cis(-th * ((p.0 - k0) as f64 - mid))));
+                }
+                rot.n_sym = cs.n_sym;
+            }
+            let rot = &rot.w;
+            for (i, sc) in score.iter_mut().enumerate() {
+                let acc = pil.iter().zip(&rot[i * m..(i + 1) * m]).fold(C32::ZERO, |a, (p, &w)| a + p.1 * w);
+                *sc += acc.norm_sqr();
+            }
+        }
+        let i = (0..n).max_by(|&a, &b| score[a].total_cmp(&score[b])).unwrap_or(SLOPE_STEPS);
+        let mut d = 0.0;
+        if i > 0 && i + 1 < n {
+            let (a, b, c) = (score[i - 1], score[i], score[i + 1]);
+            let den = a - 2.0 * b + c;
+            if den < 0.0 {
+                d = (0.5 * (a - c) / den).clamp(-0.5, 0.5);
+            }
+        }
+        (i as f32 - SLOPE_STEPS as f32 + d) * step
+    }
+
+    /// REG bundle `b`'s estimate into `out` (`pil` is scratch). `ramp` is
+    /// the CORESET's phase slope over a bundle's subcarriers (`slope_ramp`).
+    fn bundle_est(
+        &self,
+        cs: &Coreset,
+        r: &SlotRef,
+        b: usize,
+        ramp: &[C32],
+        pil: &mut Vec<(usize, C32)>,
+        out: &mut BundleEst,
+    ) {
+        self.bundle_pilots(cs, r, b, pil);
+        let kb = 12 * cs.bundle_rbs(b).start;
+        let ramp = |k: usize| ramp[k - kb];
+        // the correlation's coherent sums with the slope taken out, so a
+        // timing offset does not lower it
+        let per_sym = pil.len() / self.grid.len().max(1);
+        let (mut coh, mut tot) = (0f32, 0f32);
+        for (li, row) in self.grid.iter().enumerate() {
+            let p = &pil[li * per_sym..(li + 1) * per_sym];
+            let acc = p.iter().fold(C32::ZERO, |a, q| a + q.1 * ramp(q.0).conj());
+            coh += acc.norm_sqr() / per_sym.max(1) as f32;
+            tot += p.iter().map(|q| row[q.0].norm_sqr()).sum::<f32>();
+        }
+        let g = pil.iter().fold(C32::ZERO, |a, p| a + p.1 * ramp(p.0).conj()).scale(1.0 / pil.len().max(1) as f32);
+        let res: f32 = pil.iter().map(|p| (p.1 - g * ramp(p.0)).norm_sqr()).sum();
+        out.sig = pil.len() as f32 * g.norm_sqr();
+        // one complex gain fitted per bundle
+        out.noise = res * pil.len() as f32 / (pil.len() as f32 - 1.0).max(1.0);
+        (out.coh, out.tot) = (coh, tot);
+        out.z.clear();
+        for row in &self.grid {
+            for rb in cs.bundle_rbs(b) {
+                for kk in 0..12 {
+                    if is_dmrs(kk) {
+                        continue;
+                    }
+                    let k = 12 * rb + kk;
+                    let z = row[k].mul_conj(g * ramp(k));
+                    out.z.push(z.re);
+                    out.z.push(z.im);
+                }
+            }
+        }
+    }
+}
+
+/// One REG bundle's share of a candidate: DM-RS energy terms of the
+/// correlation and the SNR, and the equalised data (re, im per RE, per
+/// CORESET symbol), the same for every candidate that holds the bundle.
+#[derive(Default)]
+struct BundleEst {
+    coh: f32,
+    tot: f32,
+    sig: f32,
+    noise: f32,
+    z: Vec<f32>,
+}
+
+/// The bundle estimates of one CORESET grid in one slot; `clear` it
+/// before the next slot or grid.
+#[derive(Default)]
+pub(crate) struct BundleCache {
+    est: Vec<BundleEst>,
+    n: usize,
+    /// at[b]: index into `est` + 1, 0 while bundle b has none
+    at: Vec<usize>,
+    /// the grid's phase slope, once a bundle has been estimated
+    slope: Option<f32>,
+    rot: SlopeTable,
+    /// `slope_ramp` of the slope
+    ramp: Vec<C32>,
+}
+
+/// e^(j slope (k - k_mid)) over the subcarriers of one bundle of `cs`,
+/// the same for every bundle, into `out`.
+fn slope_ramp(cs: &Coreset, slope: f32, out: &mut Vec<C32>) {
+    let width = 12 * cs.bundle_rbs(0).len();
+    let mid = (width as f64 - 1.0) / 2.0;
+    out.clear();
+    out.extend((0..width).map(|i| C32::cis(slope as f64 * (i as f64 - mid))));
+}
+
+/// `common_slope`'s rotations, kept across slots.
+#[derive(Default)]
+struct SlopeTable {
+    n_sym: usize,
+    w: Vec<C32>,
+}
+
+impl BundleCache {
+    pub fn clear(&mut self) {
+        self.n = 0;
+        self.at.clear();
+        self.slope = None;
+    }
+
+    fn get(&mut self, g: &CoresetGrid, cs: &Coreset, r: &SlotRef, b: usize, pil: &mut Vec<(usize, C32)>) -> usize {
+        if b >= self.at.len() {
+            self.at.resize(b + 1, 0);
+        }
+        if self.at[b] > 0 {
+            return self.at[b] - 1;
+        }
+        if self.n == self.est.len() {
+            self.est.push(BundleEst::default());
+        }
+        if self.slope.is_none() {
+            let s = g.common_slope(cs, r, pil, &mut self.rot);
+            slope_ramp(cs, s, &mut self.ramp);
+            self.slope = Some(s);
+        }
+        g.bundle_est(cs, r, b, &self.ramp, pil, &mut self.est[self.n]);
+        self.n += 1;
+        self.at[b] = self.n;
+        self.n - 1
     }
 }
 
@@ -478,8 +638,9 @@ impl SlotRef {
 #[derive(Default)]
 pub struct CandScratch {
     bundles: Vec<usize>,
-    pil: Vec<Vec<(usize, C32)>>,
-    fits: Vec<Line>,
+    /// the candidate's bundles' indices into the cache
+    at: Vec<usize>,
+    pil: Vec<(usize, C32)>,
     pub llr: Vec<f32>,
     pub dmrs_corr: f32,
     pub snr_db: f32,
@@ -500,36 +661,83 @@ pub type Accept<'a> = dyn Fn(&[u8]) -> bool + 'a;
 /// Paths of the DCI list decoder.
 pub const LIST: usize = 8;
 
+/// Share of empty (noise only) candidates the list-decode gate lets in.
 /// The list decode costs about ten SC decodes, so it runs only where the
-/// DM-RS says a PDCCH is there: `dmrs_corr` is about S/(S+N) on a sent
-/// candidate (0.5 at 0 dB) and about 1/18 per bundle on an empty one.
-pub const LIST_MIN_CORR: f32 = 0.2;
+/// DM-RS says a PDCCH is there (`list_gate`).
+pub const LIST_NOISE_PASS: f64 = 0.002;
 
-/// A least-squares line h(k) = a + b (k - k0) through complex samples.
-struct Line {
-    k0: f32,
-    a: C32,
-    b: C32,
+/// What the common slope search adds to an empty candidate's
+/// correlation, which keeps the best of its slopes: measured offline
+/// (rue-bler gate=1) at 0.012 to 0.017 on 1-symbol CORESETs, 0.003 on 2
+/// (twice the pilots per bundle-symbol fit the slope); 3 symbols are not
+/// measured and take the 2-symbol value.
+fn slope_bias(n_sym: usize) -> f32 {
+    if n_sym <= 1 {
+        0.015
+    } else {
+        0.003
+    }
 }
 
-impl Line {
-    fn fit(p: &[(usize, C32)]) -> Self {
-        let n = p.len().max(1) as f32;
-        let k0 = p.iter().map(|&(k, _)| k as f32).sum::<f32>() / n;
-        let a = p.iter().fold(C32::ZERO, |s, &(_, v)| s + v).scale(1.0 / n);
-        let sxx: f32 = p.iter().map(|&(k, _)| (k as f32 - k0).powi(2)).sum();
-        let b = if sxx > 0.0 {
-            p.iter().fold(C32::ZERO, |s, &(k, v)| s + v.scale(k as f32 - k0)).scale(1.0 / sxx)
+/// The list-decode gate on `dmrs_corr` for a candidate of `al` CCEs in a
+/// CORESET of `n_sym` symbols: the correlation an empty candidate exceeds
+/// with probability `LIST_NOISE_PASS`, plus `slope_bias`.
+///
+/// A CCE is one bundle of 6 REGs (TS 38.211 §7.3.2.2), 6 / n_sym RBs on
+/// each symbol, so P = 18 / n_sym DM-RS per bundle and symbol (one in
+/// four subcarriers, §7.4.1.3.2). `dmrs_corr` sums |sum of P pilots|^2 / P
+/// over the T = al n_sym bundle-symbols and divides by the pilots' total
+/// energy. On noise each term is Exp(1) times the noise power and the
+/// total is about T P of it, so the correlation is Gamma(T, 1) / (T P):
+/// mean 1 / P, spread falling as 1 / sqrt(T). A sent candidate gives
+/// about S/(S+N), 0.5 at 0 dB.
+pub fn list_gate(al: usize, n_sym: usize) -> f32 {
+    let (al, n_sym) = (al.max(1), n_sym.max(1));
+    let gate =
+        |al: usize, n: usize| (gamma_upper_quantile(al * n, LIST_NOISE_PASS) / (18 * al) as f64) as f32 + slope_bias(n);
+    // the aggregation levels of TS 38.213 §10.1 (1 to 16) and 1 to 3 symbols
+    static GATES: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let g = GATES.get_or_init(|| (0..15).map(|i| gate(1 << (i / 3), i % 3 + 1)).collect());
+    let l = al.trailing_zeros() as usize;
+    if al.is_power_of_two() && l < 5 && n_sym <= 3 {
+        g[l * 3 + n_sym - 1]
+    } else {
+        gate(al, n_sym)
+    }
+}
+
+/// x with P(Gamma(t, 1) > x) = a, for integer shape t: the tail is
+/// e^-x sum_{i<t} x^i / i!, decreasing in x, so bisect.
+fn gamma_upper_quantile(t: usize, a: f64) -> f64 {
+    let tail = |x: f64| {
+        let (mut term, mut sum) = (1.0f64, 0.0f64);
+        for i in 0..t {
+            if i > 0 {
+                term *= x / i as f64;
+            }
+            sum += term;
+        }
+        (-x).exp() * sum
+    };
+    let (mut lo, mut hi) = (0.0f64, 10.0 * t as f64 + 50.0);
+    for _ in 0..100 {
+        let m = 0.5 * (lo + hi);
+        if tail(m) > a {
+            lo = m;
         } else {
-            C32::ZERO
-        };
-        Line { k0, a, b }
+            hi = m;
+        }
     }
-
-    fn at(&self, k: usize) -> C32 {
-        self.a + self.b.scale(k as f32 - self.k0)
-    }
+    lo
 }
+
+/// The common phase slope search (`common_slope`): +-SLOPE_MAX radians per
+/// subcarrier, a timing offset of about +-SLOPE_MAX / (2 pi SCS), 265 ns
+/// at 30 kHz, in SLOPE_STEPS steps each side. The score's peak is about
+/// 2 pi / 68 = 0.09 wide (a bundle spans 68 subcarriers of DM-RS), so a
+/// step of 0.0125 and the parabola find it.
+const SLOPE_MAX: f32 = 0.05;
+const SLOPE_STEPS: usize = 4;
 
 /// Build the CORESET grid of one PDCCH (tests and loopback): DM-RS on the
 /// candidate's bundles, the DCI's QPSK on the rest. Returns grid rows per
@@ -545,6 +753,7 @@ pub fn synth(
     al: usize,
     cce0: usize,
 ) -> Vec<Vec<C32>> {
+    assert!(cce0 + al <= cs.n_cce(), "candidate CCEs {cce0}..{} outside the CORESET's {}", cce0 + al, cs.n_cce());
     let code = dci_code(a.len(), al);
     let mut e = code.encode(&dci_attach_crc(a, rnti));
     let c = scrambling(n_rnti, n_id, e.len());
@@ -667,6 +876,34 @@ mod tests {
     }
 
     #[test]
+    fn gamma_quantile_and_list_gates() {
+        // Gamma(1) is Exp(1): the tail e^-x
+        assert!((gamma_upper_quantile(1, 0.002) - -(0.002f64).ln()).abs() < 1e-9);
+        // Gamma(2): e^-x (1 + x) = 0.01 at x = 6.638
+        assert!((gamma_upper_quantile(2, 0.01) - 6.638).abs() < 1e-3);
+        // measured empty-candidate p999 (rue-bler gate=1, 1000 trials per
+        // point): 0.19 for AL4 and 0.15 for AL8 on 1 symbol, 0.185 for AL16
+        // on 2; the gate sits at the 0.2% point
+        for (al, n, lo, hi) in [(4, 1, 0.175, 0.195), (8, 1, 0.135, 0.155), (16, 2, 0.17, 0.19)] {
+            let g = list_gate(al, n);
+            assert!(g > lo && g < hi, "al {al} n_sym {n}: {g}");
+        }
+        // fewer DM-RS, more noise spread: the gate falls with AL and rises
+        // with symbols (fewer pilots per bundle-symbol)
+        for n in 1..=3 {
+            for l in 0..4 {
+                assert!(list_gate(1 << l, n) > list_gate(2 << l, n));
+            }
+            assert!(n == 3 || list_gate(4, n) < list_gate(4, n + 1));
+        }
+        // off the table: same formula
+        assert_eq!(list_gate(32, 1), {
+            let x = gamma_upper_quantile(32, LIST_NOISE_PASS) / (18.0 * 32.0);
+            x as f32 + slope_bias(1)
+        });
+    }
+
+    #[test]
     fn lab_coreset0_geometry() {
         let mut cs = coreset0(&lab_mib(), -150, 6, 1).unwrap();
         // CRB 1 of a carrier whose DC is subcarrier 312
@@ -779,6 +1016,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn timing_offset_is_one_slope() {
+        // a slot 3 samples late: subcarrier k turns by -2 pi 3 k / FFT_SIZE
+        let mut cs = coreset0(&lab_mib(), -150, 6, 1).unwrap();
+        type0_css(&lab_mib(), 0, &mut cs).unwrap();
+        let d = Dci10Si { fdra: riv_encode(0, 5, 48), tdra: 0, vrb_to_prb: 0, mcs: 6, rv: 0, si_indicator: 0 };
+        let a = d.pack(48);
+        let (al, cce0, slot) = (8, 0, 2);
+        let mut rows = vec![Vec::new(); cs.first_sym];
+        rows.extend(synth(&cs, &a, SI_RNTI, 0, 1, slot, al, cce0));
+        let mut x = modulate_slot(&rows, cs.k_rb0);
+        x.rotate_right(3);
+        let cg = CoresetGrid::load(&mut Demod::new(), &x, &cs).unwrap();
+        let r = SlotRef::new(&cs, slot, cg.grid.len());
+        let s = cg.common_slope(&cs, &r, &mut Vec::new(), &mut SlopeTable::default());
+        let want = -std::f32::consts::TAU * 3.0 / crate::phy::ofdm::FFT_SIZE as f32;
+        assert!((s - want).abs() < 0.002, "slope {s} want {want}");
+        let (f, corr) = cg.try_candidate(&cs, &dci_code(a.len(), al), slot, al, cce0, SI_RNTI, 0, 1);
+        assert_eq!(Dci10Si::parse(&f.expect("decodes").bits, 48).unwrap(), d);
+        assert!(corr > 0.95, "corr {corr}");
+    }
+
     /// Cost of one slot's PDCCH work at the test cell's CORESET#0 sizes; run
     /// with `--ignored --nocapture`.
     #[test]
@@ -816,5 +1075,56 @@ mod tests {
         }
         let list_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
         println!("bench pdcch code_us={code_us:.1} load_us={load_us:.1} cand_us={cand_us:.1} list_us={list_us:.1}");
+    }
+
+    /// Per-slot search cost at the lab's CORESET#0: the type-0 candidates
+    /// (AL 4/8/16), noise only, then with one AL4 DCI at 0 dB Es/N0.
+    #[test]
+    #[ignore]
+    fn bench_search_slot() {
+        use super::search::Search;
+        let mut cs = coreset0(&lab_mib(), -150, 6, 1).unwrap();
+        type0_css(&lab_mib(), 0, &mut cs).unwrap();
+        let n_cce = cs.n_cce();
+        let mut cands = Vec::new();
+        for (al, m) in [(4, 4), (8, 2), (16, 1)] {
+            cands.extend(css_candidates(n_cce, al, m).into_iter().map(|c| (0, al, c)));
+        }
+        let mut seed = 0x1234_5678u32;
+        let mut g = || {
+            let mut u = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed as f32 + 1.0) / 4_294_967_296.0
+            };
+            let (a, b) = (u(), u());
+            (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+        };
+        let a: Vec<u8> = (0..39).map(|i| (i * 5 % 3 % 2) as u8).collect();
+        let sig = synth(&cs, &a, 0x4601, 0, 1, 3, 4, 0);
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let mut grids = Vec::new();
+        for k in 0..64 {
+            let rows: Vec<Vec<C32>> = sig
+                .iter()
+                .map(|r| {
+                    r.iter().map(|&v| (if k % 2 == 0 { C32::ZERO } else { v }) + C32::new(s * g(), s * g())).collect()
+                })
+                .collect();
+            grids.push(CoresetGrid { grid: rows });
+        }
+        let accept = |c: &[u8]| crc_rnti(c) == Some(0x4601);
+        let mut srch = Search::new(2);
+        let n = 4000;
+        for with_dci in [0, 1] {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let gr = &grids[(2 * i + with_dci) % 64];
+                std::hint::black_box(srch.run(std::slice::from_ref(gr), &[&cs], 3, &cands, 39, &accept).len());
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!("bench search with_dci={with_dci} cands={} slot_us={us:.1} {:?}", cands.len(), srch.take_counts());
+        }
     }
 }

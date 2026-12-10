@@ -12,9 +12,10 @@ baseband I/Q samples with a gNB in software; no radio hardware is involved.
 - Physical layer through NAS, including all cryptography
 - Interoperates with the ocudu gNB and the Open5GS core
 - Docker Compose demo: a full 5G network on one host
+- ROS 2 demo: stock ROS 2 nodes communicate through the UE, with a check script
 
-> **Status:** v0.1.0, the first public release. Verified over emulated radio
-> with one gNB, one core and one cell configuration. See
+> **Status:** v0.2.0. Verified over emulated radio with one gNB, one core
+> and one cell configuration. See
 > [Limitations](#limitations).
 
 ## Contents
@@ -36,13 +37,13 @@ baseband I/Q samples with a gNB in software; no radio hardware is involved.
 |---|---|
 | Cell search | PSS/SSS detection, PBCH and MIB decoding, frame timing tracked on every SSB |
 | System information | SIB1 over PDCCH/PDSCH, decoded by an ASN.1 unaligned-PER decoder driven by the TS 38.331 module |
-| Random access | PRACH preamble, RAR, Msg3, contention resolution |
-| RRC | RRCSetup, RRCSetupComplete, RRCReconfiguration, AS security mode |
-| NAS | Registration, 5G-AKA with MILENAGE, NAS security mode, PDU session establishment |
+| Random access | Random contention-based preamble selection, RAR with backoff, Msg3, contention resolution with its timer |
+| RRC | RRCSetup, RRCSetupComplete, RRCReconfiguration, AS security mode, SRB2 |
+| NAS | Registration, 5G-AKA with MILENAGE, NAS security mode, PDU session establishment, mobility registration update with the kept 5G-GUTI |
 | Security | NEA2 ciphering and NIA2 integrity (AES-based, implemented in-tree) |
 | User plane | DRB with PDCP, RLC AM (reordering, status reports), MAC with BSR and scheduling requests |
 | Link adaptation | CQI from CSI-RS, downlink HARQ with soft combining, UCI on PUSCH, timing advance |
-| Robustness | Radio link monitoring and automatic re-attach after link loss (`--recover`) |
+| Robustness | Radio link monitoring; after link loss the UE rejoins with its 5G-GUTI and security context, keeping its PDU session (`--recover`), or attaches afresh (`--recover-fresh`) |
 | Host integration | TUN interface, so standard tools (ping, iperf3) carry traffic through the UE |
 
 `unsafe` code is confined to three small modules that interface with the
@@ -76,6 +77,22 @@ docker run --rm --network container:demo-ue busybox ping -c 3 10.45.0.1
 
 docker compose -f demo/compose.yml down -v
 ```
+
+### ROS 2 over the UE
+
+[`demo/ros2.yml`](demo/ros2.yml) adds two containers running the stock ROS 2
+Jazzy demo nodes, one in the UE's network and one in the core's. The UE side
+publishes `chatter` and a synthetic camera stream (`image_tools cam2image`)
+uplink and listens to a downlink talker. DDS is restricted to the PDU
+session's addresses, so all ROS 2 traffic crosses the emulated air interface.
+
+```sh
+demo/ros2-check.sh    # builds, starts, checks, stops; KEEP=1 leaves it running
+```
+
+The script reports five verdicts: attach, uplink messages, downlink messages,
+image rate at the core, and the byte count on the UE's TUN interface, which
+shows that the traffic went over the UE rather than the Docker network.
 
 ## Running a UE
 
@@ -138,11 +155,12 @@ Open5GS.
 | Registration and data | Registers, establishes a PDU session, carries ping traffic |
 | TUN interface | ping and iperf3 run through the UE |
 | Weak signal | Throughput degrades gradually as downlink SNR falls and returns to full rate as it recovers |
-| Recovery | Re-attaches automatically after the link is cut |
+| Recovery | Rejoins automatically after the link is cut, keeping its PDU session and address |
+| ROS 2 traffic | Stock ROS 2 talker, listener and image stream run uplink and downlink through the UE (`demo/ros2-check.sh`) |
 
 Reproducible from this repository: the unit and replay tests (`make check`),
-the offline error-rate tool (`rue-bler`), and the single-UE attach in
-[`demo/`](demo/). The multi-UE and channel test setups are not part of this
+the offline error-rate tool (`rue-bler`), the single-UE attach and the ROS 2
+check in [`demo/`](demo/). The channel test setup is not part of this
 repository.
 
 ## Limitations
@@ -154,6 +172,9 @@ repository.
 - **No mobility.** Single cell; no handover or cell reselection.
 - **Partial features.** Short BSR only. DRB integrity protection and Long BSR
   are covered by unit tests only.
+- **Random access.** No preambleTransMax limit, no power ramping, one SSB.
+  After a lost contention resolution the UE starts a new RRC connection
+  attempt, so T300 restarts rather than running across the retries.
 - **CPU.** The default build requires AVX2 and FMA (see [Building](#building)).
 
 ## Capture format
@@ -176,6 +197,10 @@ rust-ue is licensed under the GNU Affero General Public License, version 3
 only (`AGPL-3.0-only`). See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). If you
 distribute rust-ue, or let others use a modified version over a network, you
 must make the complete source available to them under the same license.
+
+The binaries link the system's libzmq (MPL-2.0) dynamically; no third-party
+library is compiled into them. The demo's other components keep their own
+licenses. Details are in [`NOTICE`](NOTICE).
 
 Commercial licensing on other terms is available from Tern Labs at
 [ternlabs.io](https://ternlabs.io).

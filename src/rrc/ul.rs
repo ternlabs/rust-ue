@@ -68,11 +68,27 @@ pub const CAUSE_MO_SIGNALLING: u8 = 3;
 /// RRCSetupRequest with a 39-bit random UE identity (the UE has no
 /// 5G-S-TMSI) and `cause`; 6 octets.
 pub fn setup_request(random39: u64, cause: u8) -> [u8; 6] {
+    request(1, random39, cause)
+}
+
+/// RRCSetupRequest from a UE whose upper layers gave it a 5G-S-TMSI
+/// (48 bits): §5.3.3.3, ue-Identity ng-5G-S-TMSI-Part1, its rightmost 39
+/// bits. The RRCSetupComplete then carries Part2 (`s_tmsi_part2`).
+pub fn setup_request_s_tmsi(s_tmsi: u64, cause: u8) -> [u8; 6] {
+    request(0, s_tmsi, cause)
+}
+
+/// The leftmost 9 bits of a 48-bit 5G-S-TMSI, ng-5G-S-TMSI-Part2.
+pub fn s_tmsi_part2(s_tmsi: u64) -> u16 {
+    ((s_tmsi >> 39) & 0x1ff) as u16
+}
+
+fn request(choice: u64, id39: u64, cause: u8) -> [u8; 6] {
     let mut b = Bits::default();
     b.put(0, 1); // UL-CCCH-MessageType: c1
     b.put(0, 2); // c1: rrcSetupRequest (of 4)
-    b.put(1, 1); // InitialUE-Identity: randomValue
-    b.put(random39 & ((1 << 39) - 1), 39);
+    b.put(choice, 1); // InitialUE-Identity: ng-5G-S-TMSI-Part1 (0), randomValue (1)
+    b.put(id39 & ((1 << 39) - 1), 39);
     b.put(cause as u64 & 0xf, 4); // EstablishmentCause, 16 values
     b.put(0, 1); // spare
     let mut o = [0; 6];
@@ -81,8 +97,10 @@ pub fn setup_request(random39: u64, cause: u8) -> [u8; 6] {
 }
 
 /// RRCSetupComplete for transaction `tid` (0..3) carrying `nas`, with
-/// selectedPLMN-Identity `plmn` (1..12, the index into SIB1's list).
-pub fn setup_complete(tid: u8, plmn: u8, nas: &[u8]) -> Result<Vec<u8>, String> {
+/// selectedPLMN-Identity `plmn` (1..12, the index into SIB1's list), and
+/// ng-5G-S-TMSI-Value as ng-5G-S-TMSI-Part2 when the request went with
+/// Part1 (§5.3.3.4).
+pub fn setup_complete(tid: u8, plmn: u8, nas: &[u8], part2: Option<u16>) -> Result<Vec<u8>, String> {
     if tid > 3 || !(1..=12).contains(&plmn) {
         return Err("transaction id 0..3, selectedPLMN-Identity 1..12".into());
     }
@@ -91,9 +109,15 @@ pub fn setup_complete(tid: u8, plmn: u8, nas: &[u8]) -> Result<Vec<u8>, String> 
     b.put(2, 4); // c1: rrcSetupComplete, index 2 of 16
     b.put(tid as u64, 2); // RRC-TransactionIdentifier 0..3
     b.put(0, 1); // criticalExtensions: rrcSetupComplete
-    b.put(0, 6); // six OPTIONAL fields absent
+    b.put(0, 3); // registeredAMF, guami-Type, s-NSSAI-List absent
+    b.put(part2.is_some() as u64, 1); // ng-5G-S-TMSI-Value
+    b.put(0, 2); // lateNonCriticalExtension, nonCriticalExtension absent
     b.put(plmn as u64 - 1, 4); // INTEGER (1..maxPLMN = 12)
     b.octets(nas)?;
+    if let Some(p) = part2 {
+        b.put(1, 1); // CHOICE: ng-5G-S-TMSI-Part2
+        b.put(p as u64 & 0x1ff, 9);
+    }
     Ok(b.out)
 }
 
@@ -200,21 +224,34 @@ mod tests {
         let ies = "message.c1.rrcSetupRequest.rrcSetupRequest";
         assert_eq!(v.get(&format!("{ies}.ue-Identity.randomValue")).and_then(Val::int), Some(r as i64));
         assert_eq!(v.get(&format!("{ies}.establishmentCause")), Some(&Val::Enum("mo-Signalling".into())));
+        // an invented 5G-S-TMSI: Part1 its rightmost 39 bits, Part2 the leftmost 9
+        let t = 0xa5c3_1234_5678u64;
+        let o = setup_request_s_tmsi(t, CAUSE_MO_SIGNALLING);
+        let v = per::decode(schema(), "UL-CCCH-Message", &o).unwrap();
+        let p1 = v.get(&format!("{ies}.ue-Identity.ng-5G-S-TMSI-Part1"));
+        assert!(matches!(p1, Some(Val::Bits(_, 39))), "{p1:?}");
+        assert_eq!(p1.and_then(Val::int), Some((t & ((1 << 39) - 1)) as i64));
+        assert_eq!(s_tmsi_part2(t), (t >> 39) as u16);
+        assert_eq!((s_tmsi_part2(t) as u64) << 39 | (t & ((1 << 39) - 1)), t);
     }
 
     #[test]
     fn setup_complete_decodes() {
         for n in [5usize, 130] {
             let nas: Vec<u8> = (0..n).map(|i| i as u8 ^ 0x7e).collect();
-            let o = setup_complete(1, 1, &nas).unwrap();
-            let v = per::decode(schema(), "UL-DCCH-Message", &o).unwrap();
-            let c = "message.c1.rrcSetupComplete";
-            assert_eq!(v.get(&format!("{c}.rrc-TransactionIdentifier")).and_then(Val::int), Some(1));
-            let ies = format!("{c}.criticalExtensions.rrcSetupComplete");
-            assert_eq!(v.get(&format!("{ies}.selectedPLMN-Identity")).and_then(Val::int), Some(1));
-            assert_eq!(v.get(&format!("{ies}.dedicatedNAS-Message")), Some(&Val::Octets(nas)));
+            for part2 in [None, Some(0x1a5u16)] {
+                let o = setup_complete(1, 1, &nas, part2).unwrap();
+                let v = per::decode(schema(), "UL-DCCH-Message", &o).unwrap();
+                let c = "message.c1.rrcSetupComplete";
+                assert_eq!(v.get(&format!("{c}.rrc-TransactionIdentifier")).and_then(Val::int), Some(1));
+                let ies = format!("{c}.criticalExtensions.rrcSetupComplete");
+                assert_eq!(v.get(&format!("{ies}.selectedPLMN-Identity")).and_then(Val::int), Some(1));
+                assert_eq!(v.get(&format!("{ies}.dedicatedNAS-Message")), Some(&Val::Octets(nas.clone())));
+                let p2 = v.get(&format!("{ies}.ng-5G-S-TMSI-Value.ng-5G-S-TMSI-Part2"));
+                assert_eq!(p2.and_then(Val::int), part2.map(i64::from));
+            }
         }
-        assert!(setup_complete(4, 1, &[]).is_err());
+        assert!(setup_complete(4, 1, &[], None).is_err());
     }
 
     #[test]
@@ -240,7 +277,7 @@ mod tests {
     fn encoder_matches_the_hand_encodings() {
         let nas: Vec<u8> = (0..130).map(|i| i as u8).collect();
         let dcch = [
-            setup_complete(2, 1, &nas).unwrap(),
+            setup_complete(2, 1, &nas, None).unwrap(),
             ul_information_transfer(&nas[..9]).unwrap(),
             security_mode_complete(1),
             reconfiguration_complete(2),

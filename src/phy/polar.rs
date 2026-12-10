@@ -32,6 +32,16 @@ pub struct PolarCode {
     info: Vec<bool>,
     /// Pi(k) of clause 5.3.1.1 (identity when !il)
     pi: Vec<usize>,
+    /// cnt[i]: information bits among u_0 .. u_(i-1), N + 1 entries, so
+    /// that a decoder node knows in O(1) whether it is frozen-only or
+    /// information-only
+    cnt: Vec<u16>,
+    /// rate recovery, clauses 5.4.1.1-2 backwards: emap[m] is the
+    /// position in d of rate-matched bit m
+    emap: Vec<u16>,
+    /// d before any received LLR goes in: +inf (1e9) at shortened
+    /// positions, known zeros; 0 elsewhere
+    d0: Vec<f32>,
 }
 
 /// N of clause 5.3.1 (n_min = 5, R_min = 1/8).
@@ -97,7 +107,35 @@ impl PolarCode {
         } else {
             (0..k).collect()
         };
-        PolarCode { k, e, n, il, info, pi }
+        let cnt = std::iter::once(0)
+            .chain(info.iter().scan(0u16, |c, &b| {
+                *c += b as u16;
+                Some(*c)
+            }))
+            .collect();
+        // y_m = d_J(m) (sub-block interleaving), then bit selection
+        let sb = n / 32;
+        let j = |m: usize| SUBBLOCK_P[32 * m / n] as usize * sb + m % sb;
+        let shorten = e < n && (k as f64 / e as f64) > 7.0 / 16.0;
+        let emap = (0..e)
+            .map(|m| {
+                let y = if e >= n {
+                    m % n // repetition
+                } else if shorten {
+                    m
+                } else {
+                    m + n - e // puncturing
+                };
+                j(y) as u16
+            })
+            .collect();
+        let mut d0 = vec![0.0; n];
+        if shorten {
+            for m in e..n {
+                d0[j(m)] = 1e9;
+            }
+        }
+        PolarCode { k, e, n, il, info, pi, cnt, emap, d0 }
     }
 
     /// Encode c (K bits, CRC included) to the rate-matched e (E bits).
@@ -151,8 +189,8 @@ impl PolarCode {
     pub fn decode_into(&self, llr_e: &[f32], c: &mut Vec<u8>) {
         SCRATCH.with_borrow_mut(|s| {
             s.fit(self.n, 1);
-            self.d_llr(llr_e, &mut s.y, &mut s.llr[..self.n]);
-            sc(&mut s.llr, &mut s.bits, &self.info, &mut s.u[..self.n]);
+            self.d_llr(llr_e, &mut s.llr[..self.n]);
+            sc(&mut s.llr, &mut s.bits, &self.cnt, &mut s.u[..self.n]);
             c.clear();
             c.resize(self.k, 0);
             let cp = self.info.iter().zip(&s.u).filter(|(&i, _)| i).map(|(_, &b)| b);
@@ -173,12 +211,12 @@ impl PolarCode {
         assert!(l <= u16::MAX as usize);
         SCRATCH.with_borrow_mut(|s| {
             s.fit(self.n, l);
-            self.d_llr(llr_e, &mut s.y, &mut s.llr[..self.n]);
+            self.d_llr(llr_e, &mut s.llr[..self.n]);
             let Scratch { llr, bits, par, ls, .. } = s;
             ls.pm.clear();
             ls.pm.push(0.0);
             ls.hist.clear();
-            let np = scl(llr, bits, par, &self.info, 1, l, ls);
+            let np = scl(llr, bits, par, &self.cnt, 1, l, ls);
             let mut order: Vec<usize> = (0..np).collect();
             order.sort_by(|&a, &b| ls.pm[a].total_cmp(&ls.pm[b]));
             let mut c = vec![0u8; self.k];
@@ -198,33 +236,19 @@ impl PolarCode {
         })
     }
 
-    /// The decoder's input: E LLRs back to the N LLRs of d, into `d`
-    /// (`y` is scratch).
-    fn d_llr(&self, llr_e: &[f32], y: &mut Vec<f32>, d: &mut [f32]) {
+    /// The decoder's input: E LLRs back to the N LLRs of d, into `d`.
+    /// Repeated bits add up in received order.
+    fn d_llr(&self, llr_e: &[f32], d: &mut [f32]) {
         assert_eq!(llr_e.len(), self.e);
-        // undo bit selection into y-domain LLRs
-        y.clear();
-        y.resize(self.n, 0.0);
-        let ku = self.k as f64 / self.e as f64;
+        d.copy_from_slice(&self.d0);
         if self.e >= self.n {
-            for (m, &l) in llr_e.iter().enumerate() {
-                y[m % self.n] += l;
-            }
-        } else if ku <= 7.0 / 16.0 {
-            // punctured bits are unknown: LLR 0
-            for (m, &l) in llr_e.iter().enumerate() {
-                y[m + self.n - self.e] = l;
+            for (&p, &l) in self.emap.iter().zip(llr_e) {
+                d[p as usize] += l;
             }
         } else {
-            // shortened bits are known zeros: LLR +inf
-            for (m, v) in y.iter_mut().enumerate() {
-                *v = if m < self.e { llr_e[m] } else { 1e9 };
+            for (&p, &l) in self.emap.iter().zip(llr_e) {
+                d[p as usize] = l;
             }
-        }
-        // undo sub-block interleaving: d_J(n) = y_n
-        let sb = self.n / 32;
-        for (m, &v) in y.iter().enumerate() {
-            d[SUBBLOCK_P[32 * m / self.n] as usize * sb + m % sb] = v;
         }
     }
 }
@@ -246,7 +270,6 @@ struct Scratch {
     /// per level: L output parents, then L saved left-child parents
     par: Vec<u16>,
     ls: ListState,
-    y: Vec<f32>,
     u: Vec<u8>,
 }
 
@@ -290,7 +313,7 @@ fn g_step(a: f32, b: f32, v: u8) -> f32 {
     b + if v == 0 { a } else { -a }
 }
 
-/// List decoding over one subtree of `info.len()` = m bits. On entry,
+/// List decoding over one subtree of m = `cnt.len() - 1` bits. On entry,
 /// `llr[p m .. (p+1) m]` are the subtree's code-bit LLRs on path p, for
 /// the `np` current paths; `llr`, `bits` and `par` past this level's part
 /// are the children's. Paths may fork and die inside (`ls` tracks them).
@@ -301,13 +324,13 @@ fn scl(
     llr: &mut [f32],
     bits: &mut [u8],
     par: &mut [u16],
-    info: &[bool],
+    cnt: &[u16],
     np: usize,
     lmax: usize,
     ls: &mut ListState,
 ) -> usize {
-    let m = info.len();
-    if !info.iter().any(|&b| b) {
+    let m = cnt.len() - 1;
+    if cnt[m] == cnt[0] {
         // frozen subtree: the all-zero word; its metric is the cost of
         // every code bit that the LLRs say is a one (exact for min-sum)
         for p in 0..np {
@@ -350,7 +373,7 @@ fn scl(
             *o = f_min(a, b);
         }
     }
-    let na = scl(lchild, bchild, pchild, &info[..h], np, lmax, ls);
+    let na = scl(lchild, bchild, pchild, &cnt[..=h], np, lmax, ls);
     bva[..na * h].copy_from_slice(&bchild[..na * h]);
     pa[..na].copy_from_slice(&pchild[..na]);
     for q in 0..na {
@@ -360,7 +383,7 @@ fn scl(
             *o = g_step(l[i], l[h + i], v[i]);
         }
     }
-    let nb = scl(lchild, bchild, pchild, &info[h..], na, lmax, ls);
+    let nb = scl(lchild, bchild, pchild, &cnt[h..], na, lmax, ls);
     for r in 0..nb {
         let q = pchild[r] as usize;
         let vb = &bchild[r * h..(r + 1) * h];
@@ -374,23 +397,25 @@ fn scl(
     nb
 }
 
-/// Successive cancellation over one subtree of m = `info.len()` bits:
+/// Successive cancellation over one subtree of m = `cnt.len() - 1` bits:
 /// `llr[..m]` are its code-bit LLRs (the rest is its children's space,
-/// as `bits[m..]` is), `info` its information mask. Writes the decided u
+/// as `bits[m..]` is), `cnt` its information-bit prefix counts (m + 1
+/// entries, see `PolarCode::cnt`). Writes the decided u
 /// bits to `u` and the subtree's re-encoded code bits to `bits[..m]`.
-fn sc(llr: &mut [f32], bits: &mut [u8], info: &[bool], u: &mut [u8]) {
-    let n = info.len();
+fn sc(llr: &mut [f32], bits: &mut [u8], cnt: &[u16], u: &mut [u8]) {
+    let n = cnt.len() - 1;
+    let k = (cnt[n] - cnt[0]) as usize;
     // a frozen-only subtree decodes to zeros; an information-only one to
     // the hard decisions of its LLRs (SC decides the same bits there), and
     // its u bits are their polar transform (the transform is its own
     // inverse). An LLR of exactly 0 breaks the tie differently in the
     // two forms, so such a node takes the long way.
-    if !info.iter().any(|&b| b) {
+    if k == 0 {
         u.fill(0);
         bits[..n].fill(0);
         return;
     }
-    if info.iter().all(|&b| b) && llr[..n].iter().all(|&v| v != 0.0) {
+    if k == n && llr[..n].iter().all(|&v| v != 0.0) {
         for (b, &v) in bits[..n].iter_mut().zip(&llr[..n]) {
             *b = (v < 0.0) as u8;
         }
@@ -414,18 +439,24 @@ fn sc(llr: &mut [f32], bits: &mut [u8], info: &[bool], u: &mut [u8]) {
     let h = n / 2;
     let (l, lc) = llr.split_at_mut(n);
     let (b, bc) = bits.split_at_mut(n);
-    // d = (vA xor vB, vB): LLR of vA is the box-plus of both halves
-    for (o, (&a, &c)) in lc[..h].iter_mut().zip(l[..h].iter().zip(&l[h..])) {
-        *o = f_min(a, c);
-    }
     let (ua, ub) = u.split_at_mut(h);
-    sc(lc, bc, &info[..h], ua);
-    b[..h].copy_from_slice(&bc[..h]);
+    if cnt[h] == cnt[0] {
+        // a frozen-only left half is zeros, whatever its LLRs
+        ua.fill(0);
+        b[..h].fill(0);
+    } else {
+        // d = (vA xor vB, vB): LLR of vA is the box-plus of both halves
+        for (o, (&a, &c)) in lc[..h].iter_mut().zip(l[..h].iter().zip(&l[h..])) {
+            *o = f_min(a, c);
+        }
+        sc(lc, bc, &cnt[..=h], ua);
+        b[..h].copy_from_slice(&bc[..h]);
+    }
     // given vA: vB is seen twice, as d2 and as d1 xor vA
     for (i, o) in lc[..h].iter_mut().enumerate() {
         *o = g_step(l[i], l[h + i], b[i]);
     }
-    sc(lc, bc, &info[h..], ub);
+    sc(lc, bc, &cnt[h..], ub);
     let (b1, b2) = b.split_at_mut(h);
     for (x, &y) in b1.iter_mut().zip(&bc[..h]) {
         *x ^= y;
@@ -457,6 +488,48 @@ mod tests {
         out
     }
 
+    /// Rate recovery as clauses 5.4.1.1-2 read, bit selection then
+    /// sub-block interleaving undone in turn.
+    fn d_llr_ref(code: &PolarCode, llr_e: &[f32]) -> Vec<f32> {
+        let (n, e) = (code.n, code.e);
+        let mut y = vec![0.0f32; n];
+        if e >= n {
+            for (m, &l) in llr_e.iter().enumerate() {
+                y[m % n] += l;
+            }
+        } else if code.k as f64 / e as f64 <= 7.0 / 16.0 {
+            for (m, &l) in llr_e.iter().enumerate() {
+                y[m + n - e] = l;
+            }
+        } else {
+            for (m, v) in y.iter_mut().enumerate() {
+                *v = if m < e { llr_e[m] } else { 1e9 };
+            }
+        }
+        let sb = n / 32;
+        let mut d = vec![0.0; n];
+        for (m, &v) in y.iter().enumerate() {
+            d[SUBBLOCK_P[32 * m / n] as usize * sb + m % sb] = v;
+        }
+        d
+    }
+
+    #[test]
+    fn d_llr_matches_the_clauses() {
+        let mut seed = 7u32;
+        // repetition, puncturing, shortening; DCI and PBCH sizes
+        for (k, e) in
+            [(63, 108), (63, 216), (63, 432), (63, 864), (63, 1728), (56, 864), (40, 100), (200, 300), (30, 400)]
+        {
+            let code = PolarCode::new(k, e, 9, true);
+            let l: Vec<f32> = (0..e).map(|_| gauss(&mut seed)).collect();
+            let mut d = vec![0.0; code.n];
+            code.d_llr(&l, &mut d);
+            let r = d_llr_ref(&code, &l);
+            assert!(d.iter().zip(&r).all(|(a, b)| a.to_bits() == b.to_bits()), "K={k} E={e}");
+        }
+    }
+
     #[test]
     fn sc_shortcuts_match_plain_sc() {
         let mut s = 99u32;
@@ -472,7 +545,7 @@ mod tests {
                 let (mut u1, mut u2) = (vec![0u8; code.n], vec![0u8; code.n]);
                 let (mut lb, mut bb) = (vec![0f32; 2 * code.n], vec![0u8; 2 * code.n]);
                 lb[..code.n].copy_from_slice(&l);
-                sc(&mut lb, &mut bb, &code.info, &mut u1);
+                sc(&mut lb, &mut bb, &code.cnt, &mut u1);
                 assert_eq!(bb[..code.n], sc_ref(&l, &code.info, &mut u2)[..]);
                 assert_eq!(u1, u2, "k {k} e {e}");
             }
@@ -543,8 +616,7 @@ mod tests {
 
     /// Every path of the reference list decoder, most likely first, as c.
     fn list_ref(code: &PolarCode, llr_e: &[f32], l: usize) -> Vec<Vec<u8>> {
-        let (mut y, mut d) = (Vec::new(), vec![0f32; code.n]);
-        code.d_llr(llr_e, &mut y, &mut d);
+        let d = d_llr_ref(code, llr_e);
         let mut paths = vec![Path { pm: 0.0, u: vec![0u8; code.n] }];
         scl_ref(vec![d], &code.info, 0, l, &mut paths);
         let mut order: Vec<usize> = (0..paths.len()).collect();

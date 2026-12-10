@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 //! 5GMM in the UE, TS 24.501 V15.7.0, as far as an initial registration
-//! with 5G-AKA goes:
+//! with 5G-AKA and a mobility registration update after a lost connection
+//! go:
 //! - REGISTRATION REQUEST (§8.2.6, Table 8.2.6.1.1), plain, for an
 //!   initial registration with a SUCI under the null protection scheme:
 //!   extended protocol discriminator 0x7e (§9.2), security header type 0
@@ -47,6 +48,16 @@
 //!   NAS TRANSPORT with the PDU SESSION ESTABLISHMENT REQUEST (`sm`,
 //!   §6.4.1.2); a DL NAS TRANSPORT (§8.2.11) with N1 SM information goes to
 //!   `sm` and an accepted session is kept in `session`.
+//! - REGISTRATION ACCEPT's 5G-GUTI (TLV-E 0x77, Figure 9.11.3.4.1) is
+//!   kept. After a lost connection (§5.5.1.3.2 f) `Mm::recover` builds a
+//!   REGISTRATION REQUEST for mobility registration updating with it and
+//!   the kept context's ngKSI, integrity protected, the full message in a
+//!   ciphered NAS message container (§4.4.6), with the PDU session status
+//!   (IEI 0x50) and Uplink data status (0x40) of the kept session; KgNB
+//!   then comes from that message's COUNT (TS 33.501 A.9). Its ACCEPT is
+//!   answered per §5.5.1.3.4; a reject leaves the caller to start over.
+//! - IDENTITY REQUEST (§8.2.21) for the SUCI or the IMEISV: IDENTITY
+//!   RESPONSE (§8.2.22), plain when the request came plain.
 //! - §4.4.4.2: before security, only the messages listed there are taken
 //!   plain; everything else must be integrity protected.
 //! - SECURITY PROTECTED 5GS NAS MESSAGE (§8.2.28): EPD, security header
@@ -78,6 +89,7 @@ pub const AUTHENTICATION_REJECT: u8 = 0x58;
 pub const AUTHENTICATION_FAILURE: u8 = 0x59;
 pub const AUTHENTICATION_RESULT: u8 = 0x5a;
 pub const IDENTITY_REQUEST: u8 = 0x5b;
+pub const IDENTITY_RESPONSE: u8 = 0x5c;
 pub const CONFIGURATION_UPDATE_COMMAND: u8 = 0x54;
 pub const CONFIGURATION_UPDATE_COMPLETE: u8 = 0x55;
 pub const SECURITY_MODE_COMMAND: u8 = 0x5d;
@@ -99,8 +111,15 @@ pub const BEARER_3GPP: u8 = 0x01;
 /// The UE security capability octets this UE sends (EA0 + EA2, IA2).
 pub const UE_SEC_CAP: [u8; 2] = [0xa0, 0x20];
 
-/// The invented IMEISV (16 digits) sent when the network asks for one.
-pub const IMEISV: &str = "0000000000004200";
+/// The invented IMEISV (16 digits, TS 23.003 §6.2.2: TAC 8, SNR 6, SVN 2)
+/// sent when the network asks for one. TAC 00000000 and SVN 00; the SNR is
+/// the MSIN's last six digits, so every test USIM has its own (MSIN
+/// ...0042 gives 0000000000004200).
+pub fn imeisv_for(msin: &str) -> String {
+    let d: String = msin.chars().filter(char::is_ascii_digit).collect();
+    let snr = &d[d.len().saturating_sub(6)..];
+    format!("00000000{snr:0>6}00")
+}
 
 fn bcd(a: u8, b: u8) -> u8 {
     (b << 4) | (a & 0x0f)
@@ -112,6 +131,17 @@ fn digits(s: &str) -> Result<Vec<u8>, String> {
 
 /// REGISTRATION REQUEST for IMSI `mcc` `mnc` `msin` (an even number of MSIN digits).
 pub fn registration_request(mcc: &str, mnc: &str, msin: &str) -> Result<Vec<u8>, String> {
+    let id = suci(mcc, mnc, msin)?;
+    let mut out = vec![EPD_5GMM, SHT_PLAIN, REGISTRATION_REQUEST, 0x70 | 0x08 | 0x01];
+    out.extend_from_slice(&(id.len() as u16).to_be_bytes());
+    out.extend(id);
+    out.extend_from_slice(&[0x2e, 0x02, UE_SEC_CAP[0], UE_SEC_CAP[1]]);
+    Ok(out)
+}
+
+/// 5GS mobile identity contents for a SUCI under the null scheme (Figure
+/// 9.11.3.4.3): see the module notes.
+pub fn suci(mcc: &str, mnc: &str, msin: &str) -> Result<Vec<u8>, String> {
     let (c, n, m) = (digits(mcc)?, digits(mnc)?, digits(msin)?);
     if c.len() != 3 || !(2..=3).contains(&n.len()) || m.is_empty() || m.len() % 2 != 0 {
         return Err("MCC 3 digits, MNC 2 or 3, MSIN an even number of digits".into());
@@ -119,11 +149,31 @@ pub fn registration_request(mcc: &str, mnc: &str, msin: &str) -> Result<Vec<u8>,
     let mnc3 = if n.len() == 3 { n[2] } else { 0x0f };
     let mut id = vec![0x01, bcd(c[0], c[1]), bcd(c[2], mnc3), bcd(n[0], n[1]), 0xf0, 0xff, 0x00, 0x00];
     id.extend(m.chunks(2).map(|p| bcd(p[0], p[1])));
-    let mut out = vec![EPD_5GMM, SHT_PLAIN, REGISTRATION_REQUEST, 0x70 | 0x08 | 0x01];
-    out.extend_from_slice(&(id.len() as u16).to_be_bytes());
-    out.extend(id);
-    out.extend_from_slice(&[0x2e, 0x02, UE_SEC_CAP[0], UE_SEC_CAP[1]]);
-    Ok(out)
+    Ok(id)
+}
+
+/// A 5G-GUTI as 5GS mobile identity contents (Figure 9.11.3.4.1): "1111",
+/// type 2 in octet 4; MCC and MNC (3 octets), AMF Region ID (1), AMF Set
+/// ID (10 bits) and AMF Pointer (6 bits) (2), 5G-TMSI (4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Guti(pub [u8; GUTI_LEN]);
+
+pub const GUTI_LEN: usize = 11;
+
+impl Guti {
+    pub fn parse(v: &[u8]) -> Result<Self, String> {
+        let a: [u8; GUTI_LEN] = v.try_into().map_err(|_| format!("5G-GUTI of {} octets, not {GUTI_LEN}", v.len()))?;
+        if a[0] & 0x07 != 2 {
+            return Err(format!("mobile identity type {}, not 5G-GUTI (2)", a[0] & 0x07));
+        }
+        Ok(Guti(a))
+    }
+
+    /// The 5G-S-TMSI (TS 23.003 §2.11): AMF Set ID, AMF Pointer, 5G-TMSI;
+    /// 48 bits.
+    pub fn s_tmsi(&self) -> u64 {
+        self.0[5..].iter().fold(0, |a, &b| (a << 8) | b as u64)
+    }
 }
 
 /// 5GS mobile identity contents for an IMEISV (Figure 9.11.3.4.2): digit
@@ -323,8 +373,14 @@ pub struct Mm {
     auth: Option<(u8, [u8; 32])>,
     pub ctx: Option<Context>,
     pub state: State,
-    /// the uplink NAS COUNT the SECURITY MODE COMPLETE went with (KgNB input)
+    /// the KgNB input (33.501 A.9): the uplink NAS COUNT of the SECURITY
+    /// MODE COMPLETE, or of the mobility REGISTRATION REQUEST when no
+    /// SECURITY MODE COMMAND follows it
     pub smc_ul_count: Option<u32>,
+    /// the 5G-GUTI the last REGISTRATION ACCEPT assigned
+    pub guti: Option<Guti>,
+    /// the registration under way is a mobility registration update
+    pub mobility: bool,
     /// the REGISTRATION ACCEPT, plain
     pub accept: Option<Vec<u8>>,
     /// the PDU session to ask for once registered (`sm`)
@@ -346,6 +402,8 @@ impl Mm {
             ctx: None,
             state: State::Deregistered,
             smc_ul_count: None,
+            guti: None,
+            mobility: false,
             accept: None,
             pdu_request: None,
             session: None,
@@ -359,8 +417,59 @@ impl Mm {
         self.initial.clone()
     }
 
+    /// After a lost connection (TS 24.501 §5.5.1.3.2 f, an "RRC Connection
+    /// failure" from the lower layers): when the UE holds a 5G-GUTI and a
+    /// 5G NAS security context, the initial NAS message of the next
+    /// connection, a REGISTRATION REQUEST for mobility registration
+    /// updating (§9.11.3.7, value 2) with the GUTI, the context's ngKSI,
+    /// the PDU session status of the session kept (§9.11.3.44) and its
+    /// Uplink data status (§9.11.3.57), so the network sets its user plane
+    /// up again. §4.4.6: the message goes integrity protected (security
+    /// header type 1) with the cleartext IEs only, the whole message in a
+    /// NAS message container ciphered under the same context and COUNT.
+    /// None: no GUTI, no context, or rejected; the caller starts over
+    /// with a fresh `Mm` and an initial registration.
+    pub fn recover(&mut self) -> Option<Vec<u8>> {
+        if matches!(self.state, State::Rejected(_)) {
+            return None;
+        }
+        let guti = self.guti?;
+        let ctx = self.ctx.as_mut()?;
+        let mut head = vec![EPD_5GMM, SHT_PLAIN, REGISTRATION_REQUEST, (ctx.ngksi & 0x07) << 4 | 0x08 | 0x02];
+        head.extend_from_slice(&(GUTI_LEN as u16).to_be_bytes());
+        head.extend_from_slice(&guti.0);
+        head.extend_from_slice(&[0x2e, 0x02, UE_SEC_CAP[0], UE_SEC_CAP[1]]);
+        let mut full = head.clone();
+        if let Some(psi) = self.session.as_ref().map(|s| s.psi).filter(|p| (1..=15).contains(p)) {
+            let bits = (1u16 << psi).to_le_bytes(); // PSI(7)..PSI(0), then PSI(15)..PSI(8)
+            full.extend_from_slice(&[0x40, 2, bits[0], bits[1], 0x50, 2, bits[0], bits[1]]);
+        }
+        let count = ctx.ul;
+        let container = full.len() > head.len();
+        let mut out = head;
+        if container {
+            let mut c = full.clone();
+            ctx.cipher(count, UPLINK, &mut c);
+            out.extend(tlv_e(0x71, &c));
+        }
+        let pdu = ctx.protect(SHT_INT, &out);
+        self.smc_ul_count = Some(count);
+        self.initial = full;
+        self.mobility = true;
+        self.state = State::Initiated;
+        self.accept = None;
+        self.log.push(format!(
+            "nas mobility_registration ngksi={} ul_count={count} session={} container={}",
+            ctx.ngksi,
+            self.session.as_ref().map_or("none".into(), |s| s.psi.to_string()),
+            u8::from(container)
+        ));
+        Some(pdu)
+    }
+
     /// KgNB for this connection's AS security (33.501 A.9), once the
-    /// SECURITY MODE COMPLETE has gone.
+    /// SECURITY MODE COMPLETE or the protected mobility REGISTRATION
+    /// REQUEST has gone.
     pub fn kgnb(&self) -> Option<[u8; 32]> {
         Some(kdf::kgnb(&self.ctx.as_ref()?.kamf, self.smc_ul_count?))
     }
@@ -408,16 +517,25 @@ impl Mm {
         }
         match t {
             AUTHENTICATION_REQUEST => self.auth_request(m),
-            REGISTRATION_ACCEPT => {
-                self.accept = Some(m.to_vec());
-                self.state = State::Registered;
-                self.log.push(format!("nas registration_accept bytes={}", m.len()));
-                let mut out = vec![self.send(vec![EPD_5GMM, SHT_PLAIN, REGISTRATION_COMPLETE])];
-                if let Some(r) = self.pdu_request.clone() {
-                    self.log.push(format!("nas pdu_session_request psi={} dnn={} sst={}", r.psi, r.dnn, r.sst));
-                    out.push(self.send(sm::ul_nas_transport(&r)));
-                }
-                Ok(out)
+            REGISTRATION_ACCEPT => self.registration_accept(m),
+            IDENTITY_REQUEST => {
+                // §5.4.3.3, §8.2.21: identity type in bits 3-1 (§9.11.3.3)
+                let ty = *m.get(3).ok_or("IDENTITY REQUEST short")? & 0x07;
+                let id = match ty {
+                    1 => suci(&self.id.mcc, &self.id.mnc, &self.id.msin)?,
+                    5 => imeisv_identity(&imeisv_for(&self.id.msin))?,
+                    _ => {
+                        self.log.push(format!("nas identity_request type={ty} not handled"));
+                        return Ok(vec![]);
+                    }
+                };
+                self.log.push(format!("nas identity_request type={ty} protected={}", u8::from(protected)));
+                let mut r = vec![EPD_5GMM, SHT_PLAIN, IDENTITY_RESPONSE];
+                r.extend_from_slice(&(id.len() as u16).to_be_bytes());
+                r.extend(id);
+                // a plain request means the network holds no context to check
+                // a protected answer with
+                Ok(vec![if protected { self.send(r) } else { r }])
             }
             DL_NAS_TRANSPORT => {
                 let Some(p) = sm::dl_payload(m)? else {
@@ -465,6 +583,57 @@ impl Mm {
                 Ok(vec![])
             }
         }
+    }
+
+    /// REGISTRATION ACCEPT (§8.2.7): the 5GS registration result (LV),
+    /// then the optional IEs of Table 8.2.7.1.1. A 5G-GUTI (0x77) is kept.
+    /// After a mobility registration (§5.5.1.3.4) the PDU session status
+    /// (0x50) says whether the kept session lives on, and a REGISTRATION
+    /// COMPLETE goes only when a new 5G-GUTI came; after an initial
+    /// registration it always goes. A PDU session is asked for when none
+    /// is kept.
+    fn registration_accept(&mut self, m: &[u8]) -> Out {
+        let lr = *m.get(3).ok_or("REGISTRATION ACCEPT short")? as usize;
+        let rest = m.get(4 + lr..).ok_or("5GS registration result truncated")?;
+        let ies = optional_ies(rest, &[], &[0x77, 0x72, 0x79, 0x7a, 0x73, 0x78, 0x76])?;
+        let get = |i: u8| ies.iter().find(|(x, _)| *x == i).map(|(_, v)| v.as_slice());
+        let new_guti = match get(0x77).map(Guti::parse) {
+            Some(Ok(g)) => {
+                self.guti = Some(g);
+                true
+            }
+            Some(Err(e)) => return Err(format!("REGISTRATION ACCEPT: {e}")),
+            None => false,
+        };
+        let psi_bit = |v: &[u8], psi: u8| v.get(psi as usize / 8).is_some_and(|o| o >> (psi % 8) & 1 == 1);
+        if let (Some(st), Some(psi)) = (get(0x50), self.session.as_ref().map(|s| s.psi)) {
+            if !psi_bit(st, psi) {
+                self.log.push(format!("nas pdu_session_status psi={psi} inactive_in_network"));
+                self.session = None;
+            }
+        }
+        let reactivation = get(0x26).zip(self.session.as_ref()).map(|(r, s)| !psi_bit(r, s.psi));
+        self.accept = Some(m.to_vec());
+        self.state = State::Registered;
+        self.log.push(format!(
+            "nas registration_accept bytes={} mobility={} guti={} session_kept={} up_reactivated={}",
+            m.len(),
+            u8::from(self.mobility),
+            u8::from(new_guti),
+            u8::from(self.session.is_some()),
+            reactivation.map_or("none", |ok| if ok { "1" } else { "0" })
+        ));
+        let mut out = vec![];
+        if !self.mobility || new_guti {
+            out.push(self.send(vec![EPD_5GMM, SHT_PLAIN, REGISTRATION_COMPLETE]));
+        }
+        if self.session.is_none() {
+            if let Some(r) = self.pdu_request.clone() {
+                self.log.push(format!("nas pdu_session_request psi={} dnn={} sst={}", r.psi, r.dnn, r.sst));
+                out.push(self.send(sm::ul_nas_transport(&r)));
+            }
+        }
+        Ok(out)
     }
 
     fn auth_request(&mut self, m: &[u8]) -> Out {
@@ -528,9 +697,13 @@ impl Mm {
         ctx.dl = Some(pdu[6] as u32);
         let mut c = vec![EPD_5GMM, SHT_PLAIN, SECURITY_MODE_COMPLETE];
         if imeisv {
-            c.extend(tlv_e(0x77, &imeisv_identity(IMEISV)?));
+            c.extend(tlv_e(0x77, &imeisv_identity(&imeisv_for(&self.id.msin))?));
         }
-        c.extend(tlv_e(0x71, &self.initial));
+        // §5.4.2.3: the whole REGISTRATION REQUEST when the initial one went
+        // plain, or when the AMF asks for it (RINMR)
+        if !self.mobility || rinmr {
+            c.extend(tlv_e(0x71, &self.initial));
+        }
         self.smc_ul_count = Some(ctx.ul);
         let out = ctx.protect(SHT_INT_ENC_NEW, &c);
         self.ctx = Some(ctx);
@@ -570,6 +743,14 @@ mod tests {
         assert_eq!(v, vec![0x15, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0x54, 0xf6]);
         assert_eq!(tlv_e(0x77, &v).len(), 12, "the 12 octets of Table 8.2.26.1.1");
         assert!(imeisv_identity("123").is_err());
+    }
+
+    #[test]
+    fn imeisv_per_msin() {
+        assert_eq!(imeisv_for("0000000042"), "0000000000004200");
+        assert_eq!(imeisv_for("0000000043"), "0000000000004300");
+        assert_eq!(imeisv_for("123"), "0000000000012300");
+        assert_eq!(imeisv_for("98765432109"), "0000000043210900");
     }
 
     fn id() -> Identity {
@@ -706,6 +887,93 @@ mod tests {
         // REGISTRATION REJECT is taken plain
         mm.on_dl(&[0x7e, 0, 0x44, 0x17]).unwrap();
         assert_eq!(mm.state, State::Rejected(0x17));
+    }
+
+    /// An invented 5G-GUTI in PLMN 001/01: region 2, set 5, pointer 1,
+    /// 5G-TMSI 0xdeadbeef.
+    const GUTI: [u8; GUTI_LEN] = [0xf2, 0x00, 0xf1, 0x10, 0x02, 0x01, 0x41, 0xde, 0xad, 0xbe, 0xef];
+
+    fn accept(guti: Option<&[u8; GUTI_LEN]>, status: Option<[u8; 2]>) -> Vec<u8> {
+        let mut a = vec![0x7e, 0, 0x42, 0x01, 0x01];
+        if let Some(g) = guti {
+            a.extend(tlv_e(0x77, g));
+        }
+        if let Some(st) = status {
+            a.extend_from_slice(&[0x50, 2, st[0], st[1]]);
+        }
+        a
+    }
+
+    #[test]
+    fn mobility_registration_keeps_context_and_session() {
+        let kamf = [0x3c; 32];
+        let mut ue = Mm::new(id()).unwrap();
+        ue.pdu_request = Some(sm::Request { psi: 1, pti: 1, dnn: "internet".into(), sst: 1 });
+        // no GUTI and no context yet: nothing to recover with
+        assert!(ue.recover().is_none());
+        ue.ctx = Some(Context::new(1, kamf, 2, 2));
+        ue.ctx.as_mut().unwrap().ul = 3;
+        let mut down = Context::new(1, kamf, 2, 2);
+        // the initial registration's accept assigns the GUTI
+        let out = ue.on_dl(&down.protect_dir(SHT_INT_ENC, &accept(Some(&GUTI), None), DOWNLINK)).unwrap();
+        assert_eq!(out.len(), 2, "REGISTRATION COMPLETE, then the PDU session request");
+        assert_eq!(ue.guti, Some(Guti(GUTI)));
+        assert_eq!(ue.guti.unwrap().s_tmsi(), 0x0141_dead_beef);
+        ue.session = Some(sm::Session { psi: 1, ipv4: Some([10, 45, 1, 9]), qfi: Some(1), ssc: 1 });
+
+        // the link is lost: the next connection's initial NAS message
+        let pdu = ue.recover().unwrap();
+        assert_eq!(ue.state, State::Initiated);
+        assert_eq!((pdu[0], pdu[1], pdu[6]), (0x7e, SHT_INT, 5), "integrity only, at the next UL COUNT");
+        let net = Context::new(1, kamf, 2, 2);
+        assert_eq!(net.mac(5, UPLINK, &pdu[6..]), pdu[2..6]);
+        let m = &pdu[7..];
+        assert_eq!(&m[..4], &[0x7e, 0, 0x41, 0x1a], "ngKSI 1, FOR, mobility registration updating");
+        assert_eq!(&m[4..6], &[0, 11]);
+        assert_eq!(&m[6..17], &GUTI);
+        assert_eq!(&m[17..21], &[0x2e, 2, 0xa0, 0x20]);
+        // §4.4.6: the rest only in the ciphered container, the whole message there
+        let ies = optional_ies(&m[21..], &[], &[0x71]).unwrap();
+        assert_eq!(ies.len(), 1);
+        let mut full = ies[0].1.clone();
+        net.cipher(5, UPLINK, &mut full);
+        assert_eq!(&full[..21], &m[..21]);
+        assert_eq!(&full[21..], &[0x40, 2, 0x02, 0, 0x50, 2, 0x02, 0], "PSI 1 in uplink data and session status");
+        // no SMC follows: KgNB from the request's COUNT (33.501 A.9)
+        assert_eq!(ue.kgnb(), Some(kdf::kgnb(&kamf, 5)));
+
+        // accepted, session active, no new GUTI: nothing to send
+        let out = ue.on_dl(&down.protect_dir(SHT_INT_ENC, &accept(None, Some([0x02, 0])), DOWNLINK)).unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(ue.state, State::Registered);
+        assert!(ue.session.is_some());
+
+        // lost again; this time a new GUTI and the session gone in the network
+        ue.recover().unwrap();
+        let mut g2 = GUTI;
+        g2[10] = 0xf0;
+        let out = ue.on_dl(&down.protect_dir(SHT_INT_ENC, &accept(Some(&g2), Some([0, 0])), DOWNLINK)).unwrap();
+        assert_eq!(out.len(), 2, "REGISTRATION COMPLETE, then a new PDU session request");
+        let mut t = out[1][7..].to_vec();
+        net.cipher(out[1][6] as u32, UPLINK, &mut t);
+        assert_eq!(t, sm::ul_nas_transport(ue.pdu_request.as_ref().unwrap()));
+        assert_eq!((ue.guti, ue.session.is_none()), (Some(Guti(g2)), true));
+
+        // the network cannot use the GUTI: a plain IDENTITY REQUEST for the SUCI
+        // gets a plain answer
+        let r = ue.on_dl(&[0x7e, 0, 0x5b, 0x01]).unwrap();
+        let mut want = vec![0x7e, 0, 0x5c, 0, 13];
+        want.extend(suci("001", "01", "0000000042").unwrap());
+        assert_eq!(r, vec![want]);
+
+        // rejected (#10 implicitly de-registered): start over
+        ue.recover().unwrap();
+        ue.on_dl(&[0x7e, 0, 0x44, 10]).unwrap();
+        assert!(ue.recover().is_none());
+
+        // a GUTI of the wrong identity type is refused
+        assert!(Guti::parse(&[0xf1; GUTI_LEN]).is_err());
+        assert!(Guti::parse(&GUTI[..10]).is_err());
     }
 
     #[test]

@@ -6,8 +6,10 @@
 //! ZMQ RF wire protocol (an interface fact):
 //! - DL: the UE connects a REQ to the broker's ROUTER, sends a one-byte
 //!   request (0xFF), and gets one single-part reply of raw cf32. The sender
-//!   picks the length. A strict REQ: a reply lost to a timeout wedges the
-//!   socket, so a timeout re-arms it.
+//!   picks the length. A strict REQ with one request in flight, never
+//!   resent: a timeout keeps waiting for the same reply, because a reply
+//!   dropped with its socket takes samples out of the stream (time).
+//!   A sender that restarts leaves the REQ wedged; the session ends then.
 //! - UL: the UE binds a REP; the broker's REQ asks, the UE replies with its
 //!   next cf32 samples.
 //! - Stream position is time. The broker anchors a new UE process's local
@@ -39,19 +41,20 @@ fn bad_len(n: usize) -> io::Error {
 
 /// DL from the broker (or from `replay::serve`) over ZMQ REQ.
 pub struct ZmqRx {
-    ctx: Context,
     addr: String,
     timeout_ms: i32,
     sock: Socket,
     msg: Message,
-    /// requests that timed out (each re-armed the socket)
+    /// a request is out and its reply not yet read
+    waiting: bool,
+    /// receive calls that timed out (the request stays out)
     pub timeouts: u64,
 }
 
 impl ZmqRx {
     pub fn connect(ctx: &Context, addr: &str, timeout_ms: i32) -> io::Result<Self> {
         let sock = Self::arm(ctx, addr, timeout_ms)?;
-        Ok(ZmqRx { ctx: ctx.clone(), addr: addr.into(), timeout_ms, sock, msg: Message::new(), timeouts: 0 })
+        Ok(ZmqRx { addr: addr.into(), timeout_ms, sock, msg: Message::new(), waiting: false, timeouts: 0 })
     }
 
     fn arm(ctx: &Context, addr: &str, timeout_ms: i32) -> zmq::Result<Socket> {
@@ -65,26 +68,32 @@ impl ZmqRx {
 
     fn timed_out(&mut self) -> io::Result<Option<&[u8]>> {
         self.timeouts += 1;
-        self.sock = Self::arm(&self.ctx, &self.addr, self.timeout_ms)?;
         Err(io::Error::new(io::ErrorKind::TimedOut, format!("no DL from {} in {} ms", self.addr, self.timeout_ms)))
     }
 }
 
 impl RxSource for ZmqRx {
     fn next_block(&mut self) -> io::Result<Option<&[u8]>> {
-        loop {
-            match self.sock.send(&[0xFF], 0) {
-                Ok(()) => break,
-                Err(e) if e.is_intr() => continue,
-                Err(e) if e.is_again() => return self.timed_out(),
-                Err(e) => return Err(e.into()),
+        if !self.waiting {
+            loop {
+                match self.sock.send(&[0xFF], 0) {
+                    Ok(()) => break,
+                    Err(e) if e.is_intr() => continue,
+                    Err(e) if e.is_again() => return self.timed_out(),
+                    Err(e) => return Err(e.into()),
+                }
             }
+            self.waiting = true;
         }
         // The request is out: wait for its reply even when a stop signal
         // interrupts, so every sample the sender counted as served is read.
+        // A timeout leaves it out; the next call waits for the same reply.
         loop {
             match self.sock.recv(&mut self.msg, 0) {
-                Ok(_) => break,
+                Ok(_) => {
+                    self.waiting = false;
+                    break;
+                }
                 Err(e) if e.is_intr() => continue,
                 Err(e) if e.is_again() => return self.timed_out(),
                 Err(e) => return Err(e.into()),
@@ -319,6 +328,33 @@ pub fn serve_ul(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dl_reply_after_a_timeout_is_not_lost() {
+        let ctx = Context::new();
+        let rep = ctx.socket(zmq::REP).unwrap();
+        rep.bind("tcp://127.0.0.1:*").unwrap();
+        let ep = rep.last_endpoint().unwrap();
+        let mut dl = ZmqRx::connect(&ctx, &ep, 50).unwrap();
+        // the first request goes out and times out before the sender answers
+        let e = dl.next_block().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        let mut m = Message::new();
+        assert_eq!(rep.recv(&mut m, 0).unwrap(), 1);
+        rep.send(&[1u8; 16], 0).unwrap();
+        // the late reply is the next block: no second request, no lost samples
+        assert_eq!(dl.next_block().unwrap().unwrap(), &[1u8; 16]);
+        assert_eq!(dl.timeouts, 1);
+        assert!(!rep.poll_in(50).unwrap(), "a request was resent");
+        // and the stream goes on with a fresh request
+        let h = std::thread::spawn(move || {
+            let mut m = Message::new();
+            rep.recv(&mut m, 0).unwrap();
+            rep.send(&[2u8; 8], 0).unwrap();
+        });
+        assert_eq!(dl.next_block().unwrap().unwrap(), &[2u8; 8]);
+        h.join().unwrap();
+    }
 
     #[test]
     fn ul_zeros_leads_then_follows_rx() {

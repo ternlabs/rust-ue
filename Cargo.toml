@@ -1,6 +1,6 @@
 [package]
 name = "rust-ue"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A 5G NR SA UE written from the 3GPP specifications (ZMQ RF first)"
 license = "AGPL-3.0-only"

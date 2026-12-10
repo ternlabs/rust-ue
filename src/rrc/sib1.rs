@@ -104,6 +104,8 @@ pub struct Cell {
     pub rach: Result<RachConfig, String>,
     /// ra-ResponseWindow, slots
     pub ra_window: u32,
+    /// ra-ContentionResolutionTimer, subframes (slots at 15 kHz)
+    pub ra_conres_timer: u32,
     /// n-TimingAdvanceOffset, Tc (None when SIB1 leaves it out)
     pub n_ta_offset: Option<u64>,
     /// the UL carrier and BWP for PUSCH and PUCCH, or why they are not handled
@@ -114,6 +116,8 @@ pub struct Cell {
     pub rlf_timers: Option<crate::rlm::Timers>,
     /// T300 of the same, ms
     pub t300: Option<u32>,
+    /// contention-based preambles of SSB 0 (None: the SIB1 form is not handled)
+    pub cb_preambles: Option<u8>,
 }
 
 pub fn enum_of<'a>(v: &'a Val, path: &str) -> Option<&'a str> {
@@ -150,6 +154,34 @@ pub fn rach_from_sib1(v: &Val, rb_start: usize) -> Result<RachConfig, String> {
         grid_rbs: int(&format!("{car}.carrierBandwidth"))? as i32,
         restricted: enum_of(v, &format!("{r}.restrictedSetConfig")) != Some("unrestrictedSet"),
     })
+}
+
+/// The number of contention-based preambles per SSB (TS 38.331
+/// RACH-ConfigCommon `ssb-perRACH-OccasionAndCB-PreamblesPerSSB`, an `nX`
+/// value in its oneEighth..two choices); absent, all of
+/// totalNumberOfRA-Preambles (default 64). The integer forms of the four,
+/// eight and sixteen choices are not handled: None.
+pub fn cb_preambles(v: &Val) -> Option<u8> {
+    let r = "message.c1.systemInformationBlockType1.servingCellConfigCommon.uplinkConfigCommon.initialUplinkBWP.rach-ConfigCommon.setup";
+    let total = match v.get(&format!("{r}.totalNumberOfRA-Preambles")) {
+        Some(x) => x.int()?,
+        None => 64,
+    };
+    // TS 38.321 §5.1.2: with group B configured, a Msg3 no larger than
+    // ra-Msg3SizeGroupA (our CCCH one) takes a group A preamble
+    let group_a = match v.get(&format!("{r}.groupBconfigured.numberOfRA-PreamblesGroupA")) {
+        Some(x) => Some(u8::try_from(x.int()?).ok()?),
+        None => None,
+    };
+    let cb = match v.get(&format!("{r}.ssb-perRACH-OccasionAndCB-PreamblesPerSSB")) {
+        None => u8::try_from(total).ok(),
+        Some(Val::Choice(_, x)) => match &**x {
+            Val::Enum(e) => e.strip_prefix('n')?.parse::<u8>().ok().filter(|&n| (1..=64).contains(&n)),
+            _ => None,
+        },
+        Some(_) => None,
+    }?;
+    Some(group_a.map_or(cb, |a| a.min(cb)))
 }
 
 pub fn cell_from_sib1(v: &Val) -> Result<Cell, String> {
@@ -219,6 +251,10 @@ pub fn cell_from_sib1(v: &Val) -> Result<Cell, String> {
     let ra_window = enum_of(v, &format!("{ul}.rach-ConfigCommon.setup.rach-ConfigGeneric.ra-ResponseWindow"))
         .and_then(|e| e.trim_start_matches("sl").parse().ok())
         .unwrap_or(10);
+    // TS 38.331 RACH-ConfigCommon: sf8 .. sf64 (no default: it is mandatory)
+    let ra_conres_timer = enum_of(v, &format!("{ul}.rach-ConfigCommon.setup.ra-ContentionResolutionTimer"))
+        .and_then(|e| e.trim_start_matches("sf").parse().ok())
+        .unwrap_or(64);
     let n_ta_offset =
         enum_of(v, "message.c1.systemInformationBlockType1.servingCellConfigCommon.n-TimingAdvanceOffset")
             .and_then(|e| e.trim_start_matches('n').parse().ok());
@@ -241,11 +277,13 @@ pub fn cell_from_sib1(v: &Val) -> Result<Cell, String> {
         dl_bwp_start,
         rach,
         ra_window,
+        ra_conres_timer,
         n_ta_offset,
         ul: ul_cell,
         pucch,
         rlf_timers,
         t300,
+        cb_preambles: cb_preambles(v),
     })
 }
 
@@ -293,6 +331,37 @@ pub fn pucch_from_sib1(v: &Val) -> Result<(u8, Option<u16>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A SIB1 value holding `leaf` under rach-ConfigCommon.setup (the
+    /// path walk does not tell a SEQUENCE field from a CHOICE arm).
+    fn sib1_rach(leaf: Vec<(String, Val)>) -> Val {
+        let path = "message.c1.systemInformationBlockType1.servingCellConfigCommon.uplinkConfigCommon.initialUplinkBWP.rach-ConfigCommon.setup";
+        path.split('.').rev().fold(Val::Seq(leaf), |v, name| Val::Seq(vec![(name.into(), v)]))
+    }
+
+    #[test]
+    fn cb_preambles_of_ssb_0() {
+        let ssb = |c: &str, e: &str| {
+            (
+                "ssb-perRACH-OccasionAndCB-PreamblesPerSSB".to_string(),
+                Val::Choice(c.into(), Box::new(Val::Enum(e.into()))),
+            )
+        };
+        assert_eq!(cb_preambles(&sib1_rach(vec![ssb("one", "n8")])), Some(8));
+        assert_eq!(cb_preambles(&sib1_rach(vec![ssb("oneHalf", "n64")])), Some(64));
+        assert_eq!(cb_preambles(&sib1_rach(vec![])), Some(64), "absent: all 64");
+        let total = ("totalNumberOfRA-Preambles".to_string(), Val::Int(52));
+        assert_eq!(cb_preambles(&sib1_rach(vec![total])), Some(52));
+        let group_b =
+            ("groupBconfigured".to_string(), Val::Seq(vec![("numberOfRA-PreamblesGroupA".to_string(), Val::Int(24))]));
+        assert_eq!(cb_preambles(&sib1_rach(vec![ssb("one", "n32"), group_b.clone()])), Some(24), "group A");
+        assert_eq!(cb_preambles(&sib1_rach(vec![ssb("one", "n16"), group_b])), Some(16));
+        let four = (
+            "ssb-perRACH-OccasionAndCB-PreamblesPerSSB".to_string(),
+            Val::Choice("four".into(), Box::new(Val::Int(4))),
+        );
+        assert_eq!(cb_preambles(&sib1_rach(vec![four])), None);
+    }
 
     #[test]
     fn sliv_rows_of_the_lab_cell() {

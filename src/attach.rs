@@ -37,16 +37,20 @@
 //! - SRB1: RLC AM (`rlc`) under PDCP (`pdcp`); downlink LCID 1 SDUs go
 //!   up through both into `dcch_in`, which the caller drains and
 //!   decodes as DL-DCCH. The SR rule of §5.4.4 is approximated: an SR
-//!   while SRB1 or the DRB has data and no grant came in the last 40 slots.
+//!   while an SRB or the DRB has data and no grant came in the last 40 slots.
+//! - SRB2 (`add_srb2`, from the RRCReconfiguration, TS 38.331 §5.3.5.6.3):
+//!   its RLC AM and PDCP entities on its LCID; downlink SDUs go into
+//!   `dcch_in` as SRB1's do.
 //! - The DRB (`add_drb`, from the RRCReconfiguration): its RLC AM and
 //!   PDCP entities on its LCID; downlink SDUs go up into `ip_in`, IP
 //!   packets come down through `send_ip`. Logical channel prioritization
-//!   (TS 38.321 §5.4.3.1) is approximated by strict priority: SRB1 first,
-//!   the DRB in what is left (the test cell's DRB's prioritisedBitRate is not
-//!   modelled). The BSR (§5.4.5) is a Short BSR for the LCG of the highest
-//!   priority channel with data left; when SRB1 and the DRB both have data
-//!   the rule asks for a Long BSR, which is not built (the sum goes in the
-//!   Short BSR of SRB1's LCG).
+//!   (TS 38.321 §5.4.3.1) is approximated by strict priority: SRB1, then
+//!   SRB2, then the DRB in what is left (the SRBs' priorities 1 and 3 of
+//!   TS 38.331 §9.2.1 rank above any DRB the test cell gives; its DRB's
+//!   prioritisedBitRate is not modelled). The BSR (§5.4.5) is a Short BSR
+//!   for the LCG of the highest priority channel with data left; when
+//!   channels of two LCGs have data the rule asks for a Long BSR, which is
+//!   not built (the sum goes in the Short BSR of the highest's LCG).
 //! - Periodic CSI (TS 38.214 §5.2.1.4, TS 38.212 §6.3.1.1.2): the one
 //!   report of the CellGroupConfig, a 4-bit wideband CQI for one 1-port
 //!   NZP CSI-RS resource (no CRI, RI, PMI or LI bits), on its PUCCH
@@ -178,6 +182,13 @@ pub struct Bearer {
     pub pdcp: pdcp::Drb,
 }
 
+/// SRB2's entities and configuration.
+pub struct SrbBearer {
+    pub setup: crate::rrc::bearer::SrbSetup,
+    pub rlc: rlc::Am,
+    pub pdcp: pdcp::Srb,
+}
+
 /// The attach procedure's state.
 #[derive(Default)]
 pub struct Attach {
@@ -185,12 +196,19 @@ pub struct Attach {
     pub ccch: [u8; 6],
     /// RegistrationRequest for the RRCSetupComplete
     pub nas: Vec<u8>,
+    /// ng-5G-S-TMSI-Part2 for the RRCSetupComplete, when the request went
+    /// with Part1 (TS 38.331 §5.3.3.4)
+    pub s_tmsi_part2: Option<u16>,
     /// TC-RNTI from the RAR; the C-RNTI after contention resolution
     pub rnti: Option<u16>,
     /// N_TA in T_A steps (16 64 Tc at μ = 0)
     pub ta: i32,
     msg3_tb: Vec<u8>,
     pub msg3_slot: Option<u32>,
+    /// slot of the last Msg3 transmission, the first or a HARQ
+    /// retransmission: ra-ContentionResolutionTimer runs from its end
+    /// (TS 38.321 §5.1.5)
+    pub msg3_last: Option<u32>,
     pub msg3_retx: usize,
     pub conres: Option<u32>,
     pub lost: bool,
@@ -200,7 +218,9 @@ pub struct Attach {
     /// SRB1's RLC AM and PDCP entities
     pub rlc: rlc::Am,
     pub pdcp: pdcp::Srb,
-    /// DL-DCCH messages received on SRB1, oldest first
+    /// SRB2, once added
+    pub srb2: Option<SrbBearer>,
+    /// DL-DCCH messages received on SRB1 or SRB2, oldest first
     pub dcch_in: Vec<Vec<u8>>,
     /// the DRB, once added
     pub drb: Option<Bearer>,
@@ -244,6 +264,21 @@ impl Attach {
         self.drb = Some(Bearer { rlc: rlc::Am::with(s.rlc.clone()), pdcp: p, setup: s });
     }
 
+    /// Set up SRB2 with its PDCP entity (keys from SRB1, `rrc::conn`).
+    pub fn add_srb2(&mut self, s: crate::rrc::bearer::SrbSetup, pdcp: pdcp::Srb) {
+        self.srb2 = Some(SrbBearer { rlc: rlc::Am::with(s.rlc.clone()), pdcp, setup: s });
+    }
+
+    /// Queue a PDCP PDU on SRB 1 or 2; false for SRB2 before it is added.
+    pub fn push_srb(&mut self, srb: u8, pdu: Vec<u8>) -> bool {
+        match (srb, self.srb2.as_mut()) {
+            (2, Some(b)) => b.rlc.push(pdu),
+            (2, None) => return false,
+            _ => self.rlc.push(pdu),
+        }
+        true
+    }
+
     /// Queue an IP packet on the DRB; false when there is none.
     pub fn send_ip(&mut self, pkt: &[u8]) -> bool {
         let Some(b) = self.drb.as_mut() else { return false };
@@ -253,7 +288,9 @@ impl Attach {
     }
 
     fn pending(&self) -> bool {
-        self.rlc.pending() || self.drb.as_ref().is_some_and(|b| b.rlc.pending())
+        self.rlc.pending()
+            || self.srb2.as_ref().is_some_and(|b| b.rlc.pending())
+            || self.drb.as_ref().is_some_and(|b| b.rlc.pending())
     }
 
     fn drop_line(&mut self, slot: u32, what: &str, because: &str) {
@@ -414,13 +451,20 @@ impl Attach {
         if r.grant.hopping != 0 {
             return Err("Msg3 frequency hopping not handled".into());
         }
+        // the RAR counts only when its Msg3 can be built: an error leaves
+        // no RNTI, so the attempt is over and the caller fails it (§5.1.4)
         self.rnti = Some(r.tc_rnti);
+        let built = self
+            .grant(c, now + MSG3_DELTA, r.grant.fdra_for(c.ul.n_bwp), r.grant.tdra, r.grant.mcs, 0, 2)
+            .and_then(|(mut g, t)| {
+                g.slot = t as usize % 10;
+                Ok((macul::msg3(self.ccch, g.tbs_bytes(&c.ul)?)?, g, t))
+            });
+        let (tb, g, t) = built.inspect_err(|_| self.rnti = None)?;
         self.ta = r.ta as i32;
-        let (mut g, t) =
-            self.grant(c, now + MSG3_DELTA, r.grant.fdra_for(c.ul.n_bwp), r.grant.tdra, r.grant.mcs, 0, 2)?;
-        g.slot = t as usize % 10;
-        self.msg3_tb = macul::msg3(self.ccch, g.tbs_bytes(&c.ul)?)?;
+        self.msg3_tb = tb;
         self.msg3_slot = Some(t);
+        self.msg3_last = Some(t);
         self.log.push(format!(
             "attach msg3 slot={t} tc_rnti=0x{:04x} rb={}+{} sym={}+{} mcs={} tbs={} ta={}",
             r.tc_rnti,
@@ -455,6 +499,7 @@ impl Attach {
                 return Err(format!("Msg3 retransmission TBS {tbs} != {}", self.msg3_tb.len()));
             }
             self.msg3_retx += 1;
+            self.msg3_last = Some(t);
             self.log.push(format!("attach msg3_retx slot={t} rv={}", d.rv));
             let tb = self.msg3_tb.clone();
             self.push(Tx { slot: t, ul: Ul::Pusch(g, tb, None), what: "msg3" });
@@ -478,24 +523,24 @@ impl Attach {
             // channel but UL-CCCH, so its 2 octets are kept out of the data
             // room while anything is buffered (else a full TB never carries
             // it and the gNB only ever sees SRs)
-            let buffered = self.rlc.buffered() + self.drb.as_ref().map_or(0, |b| b.rlc.buffered());
+            let srb2_buf = |s: &Self| s.srb2.as_ref().map_or(0, |b| b.rlc.buffered());
+            let drb_buf = |s: &Self| s.drb.as_ref().map_or(0, |b| b.rlc.buffered());
+            let buffered = self.rlc.buffered() + srb2_buf(self) + drb_buf(self);
             let reserve = if buffered > 0 && tbs >= 2 { 2 } else { 0 };
             let mut left = tbs - reserve;
-            let mut drb = self.drb.as_mut();
-            let mut srb_done = false;
-            while left >= 4 {
+            // strict priority: SRB1, SRB2, the DRB; a channel is left for
+            // good once it has nothing more that fits
+            let mut stage = 0;
+            while left >= 4 && stage < 3 {
                 let room = if left > 257 { left - 3 } else { left - 2 };
-                let p = if srb_done { None } else { self.rlc.pull(room, now as u64) };
-                let (lcid, p) = match (p, drb.as_deref_mut()) {
-                    (Some(p), _) => (1, p),
-                    (None, Some(b)) => {
-                        srb_done = true;
-                        match b.rlc.pull(room, now as u64) {
-                            Some(p) => (b.setup.lcid, p),
-                            None => break,
-                        }
-                    }
-                    (None, None) => break,
+                let got = match stage {
+                    0 => self.rlc.pull(room, now as u64).map(|p| (1, p)),
+                    1 => self.srb2.as_mut().and_then(|b| b.rlc.pull(room, now as u64).map(|p| (b.setup.lcid, p))),
+                    _ => self.drb.as_mut().and_then(|b| b.rlc.pull(room, now as u64).map(|p| (b.setup.lcid, p))),
+                };
+                let Some((lcid, p)) = got else {
+                    stage += 1;
+                    continue;
                 };
                 left -= p.len() + if p.len() < 256 { 2 } else { 3 };
                 subs.push(UlSub::Sdu(lcid, p));
@@ -503,14 +548,16 @@ impl Attach {
             left += reserve;
             let sdus = subs.len();
             let srb_rest = self.rlc.buffered();
-            let drb_rest = self.drb.as_ref().map_or(0, |b| b.rlc.buffered());
-            let rest = srb_rest + drb_rest;
+            let srb2_rest = srb2_buf(self);
+            let rest = srb_rest + srb2_rest + drb_buf(self);
             // with data left a BSR goes in the kept room; with none left, a
             // kept room carries a zero BSR (a padding BSR, §5.4.5), so the
             // gNB learns the buffer is empty
             if (rest > 0 || reserve > 0) && left >= 2 {
-                let lcg = match &self.drb {
-                    Some(b) if srb_rest == 0 => b.setup.lcg,
+                let lcg = match (&self.srb2, &self.drb) {
+                    _ if srb_rest > 0 => 0,
+                    (Some(b), _) if srb2_rest > 0 => b.setup.lcg,
+                    (_, Some(b)) => b.setup.lcg,
                     _ => 0,
                 };
                 subs.push(UlSub::ShortBsr(lcg, if rest == 0 { 0 } else { rest as u32 + 2 }));
@@ -546,7 +593,7 @@ impl Attach {
             return Ok(());
         }
         self.setup = Some((now, tid));
-        let rrc = crate::rrc::ul::setup_complete(tid, 1, &self.nas)?;
+        let rrc = crate::rrc::ul::setup_complete(tid, 1, &self.nas, self.s_tmsi_part2)?;
         let pdu = self.pdcp.tx(&rrc);
         self.log.push(format!(
             "attach setup slot={now} transaction={tid} complete_bytes={} rlc_bytes={} dedicated={}",
@@ -608,6 +655,15 @@ impl Attach {
                         match self.pdcp.rx(&sdu) {
                             Ok(m) => self.dcch_in.push(m),
                             Err(e) => self.log.push(format!("attach srb1_drop slot={now} why={}", e.replace(' ', "_"))),
+                        }
+                    }
+                }
+                DlSub::Sdu { lcid, data } if self.srb2.as_ref().is_some_and(|b| b.setup.lcid == *lcid) => {
+                    let b = self.srb2.as_mut().unwrap();
+                    for sdu in b.rlc.rx(data, now as u64) {
+                        match b.pdcp.rx(&sdu) {
+                            Ok(m) => self.dcch_in.push(m),
+                            Err(e) => self.log.push(format!("attach srb2_drop slot={now} why={}", e.replace(' ', "_"))),
                         }
                     }
                 }
@@ -675,6 +731,9 @@ impl Attach {
     /// when it is due.
     pub fn tick(&mut self, now: u32, ahead: u32) {
         self.rlc.tick(now as u64);
+        if let Some(b) = self.srb2.as_mut() {
+            b.rlc.tick(now as u64);
+        }
         if let Some(b) = self.drb.as_mut() {
             b.rlc.tick(now as u64);
             self.ip_in.extend(b.pdcp.tick(now as u64));
@@ -736,6 +795,19 @@ mod tests {
             add_pos: 2,
             uci_pusch: None,
         }
+    }
+
+    #[test]
+    fn a_rar_without_a_buildable_msg3_leaves_no_rnti() {
+        let c = common();
+        let ccch = crate::rrc::ul::setup_request(0x1234, 3);
+        let mut a = Attach::new(ccch, vec![]);
+        let mut r = rar();
+        r.grant.tdra = 15; // no such PUSCH TDRA row in SIB1
+        assert!(a.on_rar(100, &r, &c).is_err());
+        assert_eq!((a.rnti, a.msg3_slot, a.msg3_last), (None, None, None));
+        a.on_rar(200, &rar(), &c).unwrap();
+        assert!(a.rnti.is_some() && a.msg3_last.is_some(), "the next RAR still counts");
     }
 
     #[test]
@@ -931,6 +1003,62 @@ mod tests {
         let b = short_bsr(tb).expect("a Short BSR in a full TB");
         assert_eq!(b >> 5, 2, "the DRB's LCG");
         assert!(b & 0x1f >= macul::bs5(15000), "the backlog, index {}", b & 0x1f);
+    }
+
+    /// SRB2: DL SDUs on its LCID go into `dcch_in`; in the UL it ranks
+    /// below SRB1 and above the DRB, and the BSR names its LCG while it has
+    /// data (invented LCG and LCIDs).
+    #[test]
+    fn srb2_down_to_dcch_and_up_before_the_drb() {
+        let c = common();
+        let mut a = Attach::new([1; 6], vec![0; 30]);
+        a.on_rar(0, &rar(), &c).unwrap();
+        a.on_pdsch(&pd(10, 0), Some(&[DlSub::ConRes([1; 6])]), Some((1, Ok(ded()))), &c).unwrap();
+        a.take(u32::MAX);
+        let d = Dci00 { fdra: 1204, tdra: 0, hopping: 0, mcs: 9, ndi: 1, rv: 0, harq: 0, tpc: 1 };
+        a.on_ul_dci(30, &d, &c).unwrap();
+        a.take(u32::MAX);
+        assert!(!a.push_srb(2, vec![1]), "no SRB2 yet");
+        let s = crate::rrc::bearer::SrbSetup { srb_id: 2, lcid: 2, rlc: rlc::Config::srb(), priority: 3, lcg: 1 };
+        a.add_srb2(s, pdcp::Srb::new(2));
+        a.add_drb(
+            crate::rrc::bearer::DrbSetup {
+                drb_id: 1,
+                pdu_session: 1,
+                qfis: vec![1],
+                pdcp_ul_bits: 18,
+                pdcp_dl_bits: 18,
+                integrity: false,
+                t_reordering: Some(220),
+                lcid: 4,
+                rlc: rlc::Config::srb(),
+                priority: 5,
+                lcg: 2,
+            },
+            pdcp::Keys::default(),
+        );
+        // DL: AMD SN 0 (12-bit, full SDU, no poll) around a PDCP SRB PDU
+        let mut dl = vec![0x80, 0];
+        dl.extend(pdcp::Srb::new(2).tx(b"dcch"));
+        a.on_pdsch(&pd(40, 0), Some(&[DlSub::Sdu { lcid: 2, data: dl }]), None, &c).unwrap();
+        assert_eq!(a.dcch_in, vec![b"dcch".to_vec()]);
+        // UL: the DRB's data queued first still goes after SRB2's
+        assert!(a.send_ip(&[0x45; 20]));
+        assert!(a.push_srb(2, vec![0x11; 10]));
+        a.on_ul_dci(60, &Dci00 { harq: 1, ..d }, &c).unwrap();
+        let t = a.take(u32::MAX);
+        let tb = t.iter().find_map(|x| if let Ul::Pusch(_, tb, _) = &x.ul { Some(tb) } else { None }).unwrap();
+        assert_eq!(tb[0] & 0x3f, 2, "SRB2 first");
+        let next = 2 + tb[1] as usize;
+        assert_eq!(tb[next] & 0x3f, 4, "then the DRB");
+        // a backlog on SRB2 alone: the BSR names SRB2's LCG
+        for _ in 0..20 {
+            assert!(a.push_srb(2, vec![0x22; 1000]));
+        }
+        a.on_ul_dci(80, &Dci00 { harq: 2, ..d }, &c).unwrap();
+        let t = a.take(u32::MAX);
+        let tb = t.iter().find_map(|x| if let Ul::Pusch(_, tb, _) = &x.ul { Some(tb) } else { None }).unwrap();
+        assert_eq!(short_bsr(tb).expect("a Short BSR") >> 5, 1, "SRB2's LCG");
     }
 
     /// The Short BSR octet of a UL MAC PDU, if it has one.

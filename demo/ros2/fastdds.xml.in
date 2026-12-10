@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- DDS for the demo: UDP on the 5G session's address only, peers found by
+     unicast. The containers share their network with the UE and the core,
+     which also sit on the Docker bridge; without the whitelist DDS would
+     find the bridge and skip the air interface. run.sh fills in SELF/PEER. -->
+<dds xmlns="http://www.eprosima.com">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>session</transport_id>
+        <type>UDPv4</type>
+        <interfaceWhiteList><address>@SELF@</address></interfaceWhiteList>
+      </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="over_5g" is_default_profile="true">
+      <rtps>
+        <userTransports><transport_id>session</transport_id></userTransports>
+        <useBuiltinTransports>false</useBuiltinTransports>
+        <builtin>
+          <initialPeersList>
+            <locator><udpv4><address>@PEER@</address></udpv4></locator>
+            <locator><udpv4><address>@SELF@</address></udpv4></locator>
+          </initialPeersList>
+        </builtin>
+      </rtps>
+    </participant>
+  </profiles>
+</dds>

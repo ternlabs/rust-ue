@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 Tern Labs
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-//! RRC in RRC_CONNECTED for SRB1 (TS 38.331 V15.8.0): what each
-//! DL-DCCH message asks of the UE, and the PDCP PDUs it answers with.
+//! RRC in RRC_CONNECTED on SRB1 and SRB2 (TS 38.331 V15.8.0): what each
+//! DL-DCCH message asks of the UE, and the PDCP PDUs it answers with, each
+//! tagged with the SRB it goes on.
 //! - DLInformationTransfer (§5.7.2): the NAS PDU goes to 5GMM; each NAS
 //!   reply goes back in a ULInformationTransfer (§5.7.3).
 //! - SecurityModeCommand (§5.3.4.3): derive KRRCint / KRRCenc from KgNB
@@ -18,15 +19,21 @@
 //!   bearer from the masterCellGroup (`bearer::drb_setup`), is handed to
 //!   the caller in `new_drb` with its user plane keys ([`Conn::up_keys`]:
 //!   KUPenc / KUPint of TS 33.501 Annex A.8 for the algorithms of the AS
-//!   SecurityModeCommand, §5.3.4.3). SRB2, when added, is not set up here:
-//!   the UE sends nothing on it.
+//!   SecurityModeCommand, §5.3.4.3). SRB2, when the radioBearerConfig adds
+//!   it (`bearer::srb2_setup`, §5.3.5.6.3), gets a PDCP entity with SRB1's
+//!   KRRCint / KRRCenc and COUNT 0 (TS 33.501 §6.8; 38.323 §5.1.1), handed
+//!   to the caller in `new_srb2`; adding it before AS security is an error.
+//! - Which SRB: ULInformationTransfer goes on SRB2 once it is established,
+//!   else on SRB1 (§5.7.3.2 via §6.2.2), so the NAS replies to a
+//!   reconfiguration that adds SRB2 already go on SRB2. Every other
+//!   message here goes on SRB1.
 //! - UECapabilityEnquiry (§5.6.1.3): for a request of rat-Type nr, a
 //!   UECapabilityInformation with the bands this UE supports
 //!   ([`BANDS`]); other RATs are left out of the reply.
 //! - RRCRelease (§5.3.8): noted; the caller leaves RRC_CONNECTED.
 //! - Anything else is listed in `unhandled`.
 
-use super::bearer::{drb_setup, DrbSetup};
+use super::bearer::{drb_setup, srb2_setup, DrbSetup, SrbSetup};
 use super::{dcch, ul};
 use crate::asn1::per::Val;
 use crate::nas::Mm;
@@ -51,7 +58,13 @@ pub struct Conn {
     pub as_alg: Option<(u8, u8)>,
     /// a DRB the last RRCReconfiguration added, for the caller to take
     pub new_drb: Option<DrbSetup>,
+    /// SRB2 as the last RRCReconfiguration added it, with its PDCP entity,
+    /// for the caller to take
+    pub new_srb2: Option<(SrbSetup, Srb)>,
 }
+
+/// A PDCP PDU to send and the SRB (1 or 2) it goes on.
+pub type SrbPdu = (u8, Vec<u8>);
 
 fn alg(v: Option<&Val>, prefix: &str) -> Result<u8, String> {
     match v {
@@ -61,8 +74,15 @@ fn alg(v: Option<&Val>, prefix: &str) -> Result<u8, String> {
 }
 
 impl Conn {
-    /// A DL-DCCH SDU from SRB1's PDCP: the PDCP PDUs to send, in order.
-    pub fn on_dcch(&mut self, sdu: &[u8], pdcp: &mut Srb, mm: &mut Mm) -> Result<Vec<Vec<u8>>, String> {
+    /// A DL-DCCH SDU from SRB1's or SRB2's PDCP: the PDCP PDUs to send, in
+    /// order. `pdcp` is SRB1's entity, `srb2` SRB2's once the caller has it.
+    pub fn on_dcch(
+        &mut self,
+        sdu: &[u8],
+        pdcp: &mut Srb,
+        mut srb2: Option<&mut Srb>,
+        mm: &mut Mm,
+    ) -> Result<Vec<SrbPdu>, String> {
         let d = dcch::decode(sdu)?;
         let tid = d.tid.unwrap_or(0) as u8;
         self.seen.push(d.kind.clone());
@@ -71,10 +91,11 @@ impl Conn {
         match d.kind.as_str() {
             "dlInformationTransfer" => {
                 if let Some(nas) = &d.nas {
-                    self.nas(nas, pdcp, mm, &mut out)?;
+                    let ul = srb2.as_deref_mut().or(self.new_srb2.as_mut().map(|x| &mut x.1));
+                    Self::nas(nas, pdcp, ul, mm, &mut out)?;
                 }
             }
-            "securityModeCommand" => out.push(self.security_mode(&d.msg, tid, pdcp, mm.kgnb())?),
+            "securityModeCommand" => out.push((1, self.security_mode(&d.msg, tid, pdcp, mm.kgnb())?)),
             "rrcReconfiguration" => {
                 let ies = "message.c1.rrcReconfiguration.criticalExtensions.rrcReconfiguration";
                 let v1530 = format!("{ies}.nonCriticalExtension");
@@ -85,6 +106,22 @@ impl Conn {
                 if let (Some(rbc), Some(cg)) = (d.msg.get(&format!("{ies}.radioBearerConfig")), &self.master_cell_group)
                 {
                     let cg = crate::asn1::per::decode(super::sib1::schema(), "CellGroupConfig", cg)?;
+                    if let Some(b) = srb2_setup(rbc, &cg)? {
+                        if srb2.is_some() || self.new_srb2.is_some() {
+                            self.log.push("rrc srb2_again".into());
+                        } else if self.as_alg.is_none() {
+                            return Err("SRB2 before AS security".into());
+                        } else {
+                            self.log.push(format!(
+                                "rrc srb2_add lcid={} rlc_sn={} t_poll_retransmit={} max_retx={} lcg={} priority={}",
+                                b.lcid, b.rlc.sn_bits, b.rlc.t_poll_retransmit, b.rlc.max_retx, b.lcg, b.priority
+                            ));
+                            let mut p = Srb::new(2);
+                            p.tx = pdcp.tx;
+                            p.rx = pdcp.rx;
+                            self.new_srb2 = Some((b, p));
+                        }
+                    }
                     if let Some(b) = drb_setup(rbc, &cg)? {
                         self.log.push(format!(
                             "rrc drb_add drb={} lcid={} pdu_session={} pdcp_sn={}/{} integrity={} t_reordering={:?} rlc_sn={} lcg={} priority={}",
@@ -100,11 +137,12 @@ impl Conn {
                     }
                 }
                 self.reconfigurations += 1;
-                out.push(pdcp.tx(&ul::reconfiguration_complete(tid)));
+                out.push((1, pdcp.tx(&ul::reconfiguration_complete(tid))));
                 if let Some(Val::List(l)) = d.msg.get(&format!("{v1530}.dedicatedNAS-MessageList")) {
                     for m in l {
                         if let Val::Octets(nas) = m {
-                            self.nas(nas, pdcp, mm, &mut out)?;
+                            let ul = srb2.as_deref_mut().or(self.new_srb2.as_mut().map(|x| &mut x.1));
+                            Self::nas(nas, pdcp, ul, mm, &mut out)?;
                         }
                     }
                 }
@@ -123,7 +161,7 @@ impl Conn {
                 };
                 self.log.push(format!("rrc capability_enquiry rats={}", rats.join(",")));
                 if rats.iter().any(|r| r == "nr") {
-                    out.push(pdcp.tx(&ul::ue_capability_information(tid, &BANDS)?));
+                    out.push((1, pdcp.tx(&ul::ue_capability_information(tid, &BANDS)?)));
                 } else {
                     self.unhandled.push(format!("ueCapabilityEnquiry rats={}", rats.join(",")));
                 }
@@ -145,9 +183,22 @@ impl Conn {
         })
     }
 
-    fn nas(&mut self, nas: &[u8], pdcp: &mut Srb, mm: &mut Mm, out: &mut Vec<Vec<u8>>) -> Result<(), String> {
-        for r in mm.on_dl(nas).map_err(|e| format!("nas {e}"))? {
-            out.push(pdcp.tx(&ul::ul_information_transfer(&r)?));
+    /// The NAS PDU to 5GMM; its replies in ULInformationTransfer on SRB2
+    /// when `srb2` is given, else on SRB1 (`srb1`).
+    fn nas(
+        nas: &[u8],
+        srb1: &mut Srb,
+        srb2: Option<&mut Srb>,
+        mm: &mut Mm,
+        out: &mut Vec<SrbPdu>,
+    ) -> Result<(), String> {
+        let replies = mm.on_dl(nas).map_err(|e| format!("nas {e}"))?;
+        let (id, p) = match srb2 {
+            Some(p) => (2, p),
+            None => (1, srb1),
+        };
+        for r in replies {
+            out.push((id, p.tx(&ul::ul_information_transfer(&r)?)));
         }
         Ok(())
     }
@@ -249,5 +300,40 @@ mod tests {
         assert!(c.security_mode(&msg, 1, &mut pdcp, Some(kgnb)).unwrap_err().contains("MAC-I"));
         let msg = per::decode(schema(), "DL-DCCH-Message", &smc(1, 1, 2)).unwrap();
         assert!(c.security_mode(&msg, 1, &mut pdcp, Some(kgnb)).is_err(), "NEA1 is not implemented");
+    }
+
+    /// The lab gNB's RRCReconfiguration at a rejoin adds SRB2: before AS
+    /// security that is an error; after it, SRB2's PDCP entity has SRB1's
+    /// keys, BEARER 1 and COUNT 0. (The NAS in the message needs a NAS
+    /// security context this test has not, so 5GMM rejects it.)
+    #[test]
+    fn reconfiguration_adds_srb2() {
+        let sdu = crate::sec::aes::hex(include_str!("../testdata/lab_srb2_reconf.hex").trim());
+        let id = crate::nas::Identity {
+            mcc: "001".into(),
+            mnc: "01".into(),
+            msin: "0000000042".into(),
+            k: [1; 16],
+            opc: [2; 16],
+        };
+        let mut mm = Mm::new(id).unwrap();
+        let mut srb1 = Srb::new(1);
+        let mut c = Conn::default();
+        assert!(c.on_dcch(&sdu, &mut srb1, None, &mut mm).unwrap_err().contains("SRB2 before AS security"));
+        let (kint, kenc) = ([7; 16], [9; 16]);
+        srb1.tx = Keys { int: Some(kint), enc: Some(kenc) };
+        srb1.rx = srb1.tx;
+        let mut c = Conn { as_alg: Some((2, 2)), ..Default::default() };
+        let _ = c.on_dcch(&sdu, &mut srb1, None, &mut mm);
+        let (s, mut p) = c.new_srb2.take().expect("SRB2 added");
+        assert_eq!((s.srb_id, s.lcid), (2, 2));
+        assert!(c.log.iter().any(|l| l.starts_with("rrc srb2_add lcid=2")));
+        // a DL PDU under KRRCint / KRRCenc, BEARER 1 (rb 2 − 1), COUNT 0
+        let mut pdu = vec![0, 0, 0x5a, 0xa5];
+        let mac = nia2(&kint, 0, 1, DOWNLINK, &pdu);
+        pdu.extend_from_slice(&mac);
+        nea2(&kenc, 0, 1, DOWNLINK, &mut pdu[2..]);
+        assert_eq!(p.rx(&pdu).unwrap(), vec![0x5a, 0xa5]);
+        assert_eq!(p.tx_next(), 0);
     }
 }

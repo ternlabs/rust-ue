@@ -20,6 +20,7 @@ use super::pdcch::dmrs_seq;
 use super::seq::{gold, gold_words};
 use super::tables::{MCS_TABLE1, TBS_TABLE};
 use super::uci;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
 /// One TDRA row as it applies to the cell's dmrs-TypeA-Position.
@@ -459,7 +460,7 @@ impl Dlsch {
             fresh: soft.n == 0,
             max_iter,
             k_prime: s.k_prime,
-            crc: s.c > 1,
+            crc: if s.c > 1 { (CRC24B, 24) } else { (self.crc().0, self.crc().1 as u32) },
         };
         soft.n += 1;
         // the code blocks are independent: block 0 on this thread, the
@@ -492,8 +493,9 @@ impl Dlsch {
         for c in blocks {
             b.extend_from_slice(&c?[..per]);
         }
+        // one block: `run` checked the transport block's CRC already
         let (poly, l) = self.crc();
-        if !crc::check(&b, poly, l as u32) {
+        if s.c > 1 && !crc::check(&b, poly, l as u32) {
             return None;
         }
         b.truncate(self.tbs);
@@ -513,8 +515,10 @@ struct CbJob {
     fresh: bool,
     max_iter: usize,
     k_prime: usize,
-    /// check the block's CRC24B (more than one block)
-    crc: bool,
+    /// the CRC over the block's first `k_prime` bits: CRC24B with more
+    /// than one block, else the transport block's own (L = 0, so the
+    /// block is the whole transport block and its CRC)
+    crc: (u32, u32),
 }
 
 /// Working memory of one code block's decode.
@@ -552,9 +556,75 @@ impl CbJob {
         w.buf.clear();
         w.buf.extend_from_slice(cb);
         w.buf[2 * z + filler.start..2 * z + filler.end].fill(100.0);
-        let c = code.decode_with(&w.buf, self.max_iter, &mut w.ldpc).map(|(c, _)| c);
-        c.filter(|c| !self.crc || crc::check(&c[..self.k_prime], CRC24B, 24))
+        let before = w.ldpc.counts;
+        let (poly, l) = self.crc;
+        let ok = |c: &[u8]| crc::check(&c[..self.k_prime], poly, l);
+        let c = code.decode_checked(&w.buf, self.max_iter, &mut w.ldpc, ok);
+        let after = w.ldpc.counts;
+        let failed8 = after.failed8 - before.failed8;
+        // an 8-bit result was checked inside; a 16-bit one is checked here
+        let by8 = after.tried8 > before.tried8 && failed8 == 0;
+        let c = c.map(|(c, _)| c).filter(|c| by8 || ok(c));
+        let st = &CB_STATS;
+        st.blocks.fetch_add(1, Relaxed);
+        st.iters.fetch_add(after.iters - before.iters, Relaxed);
+        st.tried8.fetch_add(after.tried8 - before.tried8, Relaxed);
+        st.failed8.fetch_add(failed8, Relaxed);
+        st.wrong8.fetch_add(after.wrong8 - before.wrong8, Relaxed);
+        st.failed.fetch_add(c.is_none() as u64, Relaxed);
+        c
     }
+}
+
+/// Code block decodes across all workers, for the receiver's profile.
+struct CbStats {
+    blocks: AtomicU64,
+    iters: AtomicU64,
+    tried8: AtomicU64,
+    failed8: AtomicU64,
+    wrong8: AtomicU64,
+    failed: AtomicU64,
+}
+
+static CB_STATS: CbStats = CbStats {
+    blocks: AtomicU64::new(0),
+    iters: AtomicU64::new(0),
+    tried8: AtomicU64::new(0),
+    failed8: AtomicU64::new(0),
+    wrong8: AtomicU64::new(0),
+    failed: AtomicU64::new(0),
+};
+
+/// LDPC iteration cap of the live receive paths (one decode attempt; HARQ
+/// retransmissions add the rest). Env `RUE_MAX_ITER` overrides it for
+/// measurement runs.
+pub const MAX_ITER: usize = 25;
+
+/// The cap in force: `RUE_MAX_ITER` when set and valid, else [`MAX_ITER`]
+/// (an invalid value is reported on stderr once).
+pub fn max_iter() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RUE_MAX_ITER")
+            .ok()
+            .map(|v| match v.parse() {
+                Ok(n) if (1..=100).contains(&n) => n,
+                _ => {
+                    eprintln!("RUE_MAX_ITER={v:?} is not 1..=100; using {MAX_ITER}");
+                    MAX_ITER
+                }
+            })
+            .unwrap_or(MAX_ITER)
+    })
+}
+
+/// Code block counts since the last call, and zero them: blocks decoded,
+/// LDPC iterations run (both widths), blocks tried in 8 bits, of those
+/// failed in 8 bits, of those a codeword that failed the CRC, blocks
+/// failed (both widths, or the CRC).
+pub fn take_cb_stats() -> [u64; 6] {
+    let st = &CB_STATS;
+    [&st.blocks, &st.iters, &st.tried8, &st.failed8, &st.wrong8, &st.failed].map(|a| a.swap(0, Relaxed))
 }
 
 /// A block's job: index, soft buffer, LLRs, parameters, code, reply.
@@ -1100,10 +1170,11 @@ mod tests {
         let snr: f64 = std::env::var("SNR").ok().and_then(|v| v.parse().ok()).unwrap_or(11.0);
         let (qm, r1024) = mcs1(mcs).unwrap();
         let dmrs = dmrs_symbols_type_a(2, 14, 2);
+        let n_rb: usize = std::env::var("N_RB").ok().and_then(|v| v.parse().ok()).unwrap_or(52);
         let a = Alloc {
-            k_ref: -312,
+            k_ref: -6 * n_rb as i32,
             rb_start: 0,
-            n_rb: 52,
+            n_rb,
             s: 1,
             l: 13,
             dmrs: dmrs.clone(),
@@ -1115,7 +1186,7 @@ mod tests {
             dmrs_rb0: 0,
             skip: vec![],
         };
-        let tbs = tbs(13, 36, 0, 52, qm, r1024, 1);
+        let tbs = tbs(13, 36, 0, n_rb, qm, r1024, 1);
         let d = Dlsch { tbs, r1024, qm, rv: 0, n_ref: None };
         let mut seed = 7u64;
         let mut rnd = || {
@@ -1139,6 +1210,8 @@ mod tests {
         let mut proc_ = crate::mac::harq::DlProc::default();
         let mut t_prep = Duration::ZERO;
         let s = d.segments();
+        // kept across TBs, as a decoding thread keeps its own
+        let mut sc = ldpc::Scratch::default();
         for _ in 0..n {
             let mut x = x0.clone();
             for v in x.iter_mut() {
@@ -1152,11 +1225,11 @@ mod tests {
             }
             let llr = receive(&mut dm, &x, &a).unwrap().0;
             let t0 = Instant::now();
-            let ok = d.decode(&llr, 25).as_ref() == Some(&tb);
+            let ok = d.decode(&llr, max_iter()).as_ref() == Some(&tb);
             t_all += t0.elapsed();
             ndi ^= 1;
             let t0 = Instant::now();
-            std::hint::black_box(proc_.receive(ndi, &d, &llr, 25));
+            std::hint::black_box(proc_.receive(ndi, &d, &llr, max_iter()));
             t_proc += t0.elapsed();
             if !ok {
                 fails += 1;
@@ -1178,7 +1251,6 @@ mod tests {
                 at += e;
             }
             t_rr += t.elapsed();
-            let mut sc = ldpc::Scratch::default();
             for b in &bufs {
                 let t = Instant::now();
                 let mut buf = b.clone();
@@ -1188,9 +1260,11 @@ mod tests {
                 std::hint::black_box(code.decode_with(&buf, 0, &mut sc));
                 t_prep += t.elapsed();
                 let t = Instant::now();
-                let c = code.decode_with(&buf, 25, &mut sc);
+                let before = sc.counts.iters;
+                let c = code.decode_with(&buf, max_iter(), &mut sc);
                 t_dec += t.elapsed();
-                iters += c.as_ref().map_or(25, |x| x.1);
+                // both widths, a failed 8-bit attempt included
+                iters += (sc.counts.iters - before) as usize;
                 let t = Instant::now();
                 if let Some((c, _)) = c {
                     std::hint::black_box(crc::check(&c[..s2.k_prime], CRC24B, 24));
@@ -1199,8 +1273,8 @@ mod tests {
             }
         }
         let u = |d: Duration| d.as_secs_f64() * 1e6 / n as f64;
-        println!("bench parts mcs={mcs} snr={snr} tbs={tbs} c={} z={} fails={fails} iters_per_cb={:.2} decode_wall_us={:.0} harq_new_tb_us={:.0} | serial: seg_us={:.1} rate_recover_us={:.1} clone_us={:.1} ldpc_us={:.1} cbcrc_us={:.1} prep_us={:.1}",
-            s.c, s.z, iters as f64 / (n * s.c) as f64, u(t_all), u(t_proc), u(t_seg), u(t_rr), u(t_cl), u(t_dec), u(t_crc), u(t_prep));
+        println!("bench parts mcs={mcs} snr={snr} tbs={tbs} c={} z={} fails={fails} iters_per_cb={:.2} decode_wall_us={:.0} harq_new_tb_us={:.0} | serial: seg_us={:.1} rate_recover_us={:.1} clone_us={:.1} ldpc_us={:.1} cbcrc_us={:.1} prep_us={:.1} | {:?}",
+            s.c, s.z, iters as f64 / (n * s.c) as f64, u(t_all), u(t_proc), u(t_seg), u(t_rr), u(t_cl), u(t_dec), u(t_crc), u(t_prep), sc.counts);
     }
 
     /// The pooled decode sums exactly what the per-block rate_recover sums
@@ -1277,7 +1351,7 @@ mod tests {
                             .map(|cb| {
                                 let mut b = cb.clone();
                                 b[2 * s2.z + filler.start..2 * s2.z + filler.end].fill(100.0);
-                                code.decode(&b, 25)
+                                code.decode(&b, max_iter())
                                     .map(|(c, _)| c)
                                     .filter(|c| s2.c == 1 || crc::check(&c[..s2.k_prime], CRC24B, 24))
                             })

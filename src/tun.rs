@@ -107,11 +107,25 @@ impl Tun {
 
 /// The `ip` commands that give device `dev` the address `addr`/32, the MTU
 /// and the routes, and set it up. Routes are CIDR strings.
-pub fn ip_commands(dev: &str, addr: [u8; 4], mtu: u16, routes: &[String]) -> Vec<Vec<String>> {
-    let a = format!("{}.{}.{}.{}/32", addr[0], addr[1], addr[2], addr[3]);
+///
+/// `old` is the address of the attach before a recovery, if any. A new
+/// address replaces the old one. The same address is not put back: the
+/// device kept it, unless something outside moved it on purpose (a gateway
+/// that hands the address to a host behind the UE removes it from the
+/// device), and adding it again would take that host's downlink back.
+pub fn ip_commands(dev: &str, addr: [u8; 4], old: Option<[u8; 4]>, mtu: u16, routes: &[String]) -> Vec<Vec<String>> {
+    let cidr = |a: [u8; 4]| format!("{}.{}.{}.{}/32", a[0], a[1], a[2], a[3]);
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    let mut c =
-        vec![s(&["addr", "replace", &a, "dev", dev]), s(&["link", "set", "dev", dev, "mtu", &mtu.to_string(), "up"])];
+    let mut c = Vec::new();
+    match old {
+        Some(o) if o == addr => {}
+        Some(o) => {
+            c.push(s(&["addr", "del", &cidr(o), "dev", dev]));
+            c.push(s(&["addr", "replace", &cidr(addr), "dev", dev]));
+        }
+        None => c.push(s(&["addr", "replace", &cidr(addr), "dev", dev])),
+    }
+    c.push(s(&["link", "set", "dev", dev, "mtu", &mtu.to_string(), "up"]));
     for r in routes {
         c.push(s(&["route", "replace", r, "dev", dev]));
     }
@@ -166,10 +180,18 @@ mod tests {
 
     #[test]
     fn ip_command_list() {
-        let c = ip_commands("rue0", [10, 45, 1, 7], 1400, &["10.45.0.0/16".into()]);
-        assert_eq!(c[0].join(" "), "addr replace 10.45.1.7/32 dev rue0");
-        assert_eq!(c[1].join(" "), "link set dev rue0 mtu 1400 up");
-        assert_eq!(c[2].join(" "), "route replace 10.45.0.0/16 dev rue0");
-        assert_eq!(c.len(), 3);
+        let r = ["10.45.0.0/16".to_string()];
+        let j = |c: Vec<Vec<String>>| c.iter().map(|x| x.join(" ")).collect::<Vec<_>>();
+        let link = "link set dev rue0 mtu 1400 up";
+        let route = "route replace 10.45.0.0/16 dev rue0";
+        // first attach
+        let c = j(ip_commands("rue0", [10, 45, 1, 7], None, 1400, &r));
+        assert_eq!(c, ["addr replace 10.45.1.7/32 dev rue0", link, route]);
+        // a recovery with a new address drops the old one
+        let c = j(ip_commands("rue0", [10, 45, 1, 8], Some([10, 45, 1, 7]), 1400, &r));
+        assert_eq!(c, ["addr del 10.45.1.7/32 dev rue0", "addr replace 10.45.1.8/32 dev rue0", link, route]);
+        // a recovery with the same address leaves the address alone
+        let c = j(ip_commands("rue0", [10, 45, 1, 7], Some([10, 45, 1, 7]), 1400, &r));
+        assert_eq!(c, [link, route]);
     }
 }

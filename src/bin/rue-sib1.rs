@@ -310,7 +310,7 @@ fn sib1_pdsch(
     )?;
     let CssRx { llr, st, dl, .. } = r;
     let (tbs, qm) = (dl.tbs, dl.qm);
-    let Some(bits) = dl.decode(&llr, 25) else {
+    let Some(bits) = dl.decode(&llr, rue::phy::pdsch::max_iter()) else {
         let mut why = format!("crc corr={:.2} snr_db={:.1} tbs={tbs} g={}", st.dmrs_corr, st.snr_db, llr.len());
         if let Some(e) = expect.filter(|e| e.len() * 8 == tbs) {
             // how many coded bits the expected TB would agree with

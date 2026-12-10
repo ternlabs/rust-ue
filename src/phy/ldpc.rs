@@ -5,7 +5,8 @@
 //! base graphs (Tables 5.3.2-2/3, in `tables.rs`), encoding (5.3.2), rate
 //! matching (5.4.2). The encoder exists for tests and loopback; it solves
 //! the 4 core parity groups by GF(2) elimination and the extension groups
-//! row by row. The decoder is textbook layered normalised min-sum, own code.
+//! row by row. The decoder is textbook layered normalised (offset) min-sum
+//! in fixed point, 8 bits first and 16 bits when that fails; own code.
 //!
 //! Bits are one per byte. LLRs are positive for bit 0.
 
@@ -249,11 +250,12 @@ impl Code {
             for &(j, p) in row {
                 xor_rot(acc, &x[j * z..(j + 1) * z], p);
             }
-            acc.iter().all(|&b| b == 0)
+            // an OR over the row vectorises; `all` stops at each byte
+            acc.iter().fold(0, |o, &b| o | b) == 0
         })
     }
 
-    /// Layered normalised min-sum. `llr` covers all cols Z variables (the
+    /// Layered normalised (offset) min-sum. `llr` covers all cols Z variables (the
     /// punctured 2Z and untransmitted parity at 0, fillers large positive).
     /// Returns the K systematic hard bits when the syndrome clears.
     pub fn decode(&self, llr: &[f32], max_iter: usize) -> Option<(Vec<u8>, usize)> {
@@ -263,88 +265,212 @@ impl Code {
     /// `decode` with working memory `s` kept between calls, so a decode
     /// allocates nothing once it has been used at this size.
     ///
-    /// The decoder runs in 16-bit fixed point: 8 values per 128-bit
-    /// vector instruction where f32 fits 4. Min-sum does not change when
-    /// all LLRs are scaled by one factor, so each block is scaled to a
-    /// mean |LLR| of `MEAN_Q` on its parity columns (they hold no filler)
-    /// and truncated to an integer. Sums saturate; values stay within
-    /// +-32767 so that a magnitude always fits.
+    /// The decoder runs in fixed point. Min-sum does not change when all
+    /// LLRs are scaled by one factor, so each block is scaled to a set
+    /// mean |LLR| on its parity columns (they hold no filler). A block is
+    /// first decoded in 8 bits (32 values per 256-bit vector instruction)
+    /// and, when that fails, again from the start in 16 bits. The 8-bit
+    /// decoder loses a little sensitivity, so it is only a fast path:
+    /// every block it cannot decode gets the full 16-bit decode, and a
+    /// block fails only when the 16-bit decoder fails too. When most
+    /// recent 8-bit attempts on blocks of this shape fail (`Pick`), the 8-bit attempt is
+    /// skipped, as it would cost time and decode nothing. The iteration
+    /// count returned is that of the decoder that succeeded.
     pub fn decode_with(&self, llr: &[f32], max_iter: usize, s: &mut Scratch) -> Option<(Vec<u8>, usize)> {
-        let (z, kb) = (self.z, self.bg.kb());
+        self.decode_checked(llr, max_iter, s, |_| true)
+    }
+
+    /// `decode_with`, where an 8-bit result must also pass `ok` (the
+    /// block's CRC) to be kept. A cleared syndrome is only a codeword,
+    /// maybe a wrong one: at high rate only the 4 core row groups are
+    /// checked, and the coarser 8-bit decoder can settle on a nearby
+    /// codeword the 16-bit one would not. Such a block is decoded again
+    /// in 16 bits, as one whose syndrome did not clear. The 16-bit
+    /// result is returned unchecked; the caller checks it.
+    pub fn decode_checked(
+        &self,
+        llr: &[f32],
+        max_iter: usize,
+        s: &mut Scratch,
+        ok: impl Fn(&[u8]) -> bool,
+    ) -> Option<(Vec<u8>, usize)> {
         assert_eq!(llr.len(), self.n_vars());
-        // row groups whose own parity column carries information
+        let (z, groups) = (self.z, self.groups(llr));
+        let Scratch { w8, w16, hard, acc, pick, counts } = s;
+        if max_iter == 0 {
+            return self.layered(llr, groups, 0, w16, hard, acc);
+        }
+        if pick.try8((self.bg, z, groups)) {
+            counts.tried8 += 1;
+            let r = self.layered(llr, groups, max_iter, w8, hard, acc);
+            counts.iters += r.as_ref().map_or(max_iter, |x| x.1) as u64;
+            let wrong = r.as_ref().is_some_and(|(b, _)| !ok(b));
+            pick.note(r.is_none() || wrong);
+            if r.is_some() && !wrong {
+                return r;
+            }
+            counts.failed8 += 1;
+            counts.wrong8 += wrong as u64;
+        } else {
+            counts.skipped8 += 1;
+        }
+        let r = self.layered(llr, groups, max_iter, w16, hard, acc);
+        counts.iters += r.as_ref().map_or(max_iter, |x| x.1) as u64;
+        r
+    }
+
+    /// Row groups whose own parity column carries information (at least
+    /// the 4 core groups): columns past the last nonzero LLR were not sent.
+    fn groups(&self, llr: &[f32]) -> usize {
+        let z = self.z;
         let last = (0..self.bg.cols()).rev().find(|&j| llr[j * z..(j + 1) * z].iter().any(|&v| v != 0.0)).unwrap_or(0);
-        let groups = (last + 1).saturating_sub(kb).clamp(4, self.bg.rows());
+        (last + 1).saturating_sub(self.bg.kb()).clamp(4, self.bg.rows())
+    }
+
+    /// One decode in the width `T`, over the first `groups` row groups.
+    fn layered<T: Fixed>(
+        &self,
+        llr: &[f32],
+        groups: usize,
+        max_iter: usize,
+        w: &mut Work<T>,
+        hard: &mut Vec<u8>,
+        acc: &mut Vec<u8>,
+    ) -> Option<(Vec<u8>, usize)> {
+        // Check-to-variable scaling: x 0.75, or for base graph 1 codes with
+        // at least 18 active row groups (rate about 0.58 or lower) x 0.875
+        // less an offset of MEAN_Q / 8. In offline AWGN sweeps (rue-bler,
+        // MCS 0-27, 4 and 52 RBs) the second form needs 5-11% fewer
+        // iterations there at an equal or lower BLER; at higher rates the
+        // offset is too large for the few check rows, and small base graph
+        // 2 blocks lose a little, so both keep x 0.75. In 8 bits the offset
+        // rounds to 1 and x 0.875 leaves magnitudes under 8 as they are, so
+        // the low-rate form is in effect "less 1"; offline (rue-bler, MCS
+        // 5-12, 52 RBs) it fails fewer 8-bit attempts and runs fewer
+        // iterations than x 0.75 or x 0.875 with no offset. The shift is a
+        // constant of each instance: AVX2 has no variable shift of 8-bit
+        // lanes, and a constant one is cheaper for both widths.
+        //
+        // Lanes (checks updated together, their state in registers over
+        // the edges of a row group; Z is padded to a whole number of
+        // blocks): in a pinned bench 128 lanes cost 4-13% less per block
+        // than 32 at Z of 208 and more, but padding a small Z to 128
+        // wastes most of the work (Z = 22: 68 us against 41), so a small Z
+        // takes 32.
+        let low_rate = self.bg == Bg::One && groups >= 18;
+        let off = if low_rate { T::quant(T::MEAN_Q / 8.0) } else { T::ZERO };
+        match (low_rate, self.z < 128) {
+            (true, true) => self.layered_by::<T, 3, 32>(llr, groups, max_iter, off, w, hard, acc),
+            (true, false) => self.layered_by::<T, 3, 128>(llr, groups, max_iter, off, w, hard, acc),
+            (false, true) => self.layered_by::<T, 2, 32>(llr, groups, max_iter, off, w, hard, acc),
+            (false, false) => self.layered_by::<T, 2, 128>(llr, groups, max_iter, off, w, hard, acc),
+        }
+    }
+
+    /// `layered` with check messages `a - (a >> SHIFT) - offset`.
+    #[allow(clippy::too_many_arguments)]
+    fn layered_by<T: Fixed, const SHIFT: u32, const W: usize>(
+        &self,
+        llr: &[f32],
+        groups: usize,
+        max_iter: usize,
+        offset: T,
+        w: &mut Work<T>,
+        hard: &mut Vec<u8>,
+        acc: &mut Vec<u8>,
+    ) -> Option<(Vec<u8>, usize)> {
+        let (z, kb) = (self.z, self.bg.kb());
         let rows = &self.rows[..groups];
-        const MEAN_Q: f32 = 512.0;
-        const LIM: i16 = i16::MAX;
         let par = &llr[kb * z..(kb + groups) * z];
-        let mean = par.iter().map(|v| v.abs()).sum::<f32>() / par.len() as f32;
-        let scale = if mean > 0.0 { MEAN_Q / mean } else { 1.0 };
-        let Scratch { l, msg, q, min1, min2, sign, hard, acc } = s;
+        // summed in 8 lanes so it vectorises; the order differs from a
+        // plain sum only in the last bits of the scale
+        let mut lanes = [0f32; 8];
+        let chunks = par.chunks_exact(8);
+        let tail: f32 = chunks.remainder().iter().map(|v| v.abs()).sum();
+        for c in chunks {
+            for (a, v) in lanes.iter_mut().zip(c) {
+                *a += v.abs();
+            }
+        }
+        let mean = (lanes.iter().sum::<f32>() + tail) / par.len() as f32;
+        let scale = if mean > 0.0 { T::MEAN_Q / mean } else { 1.0 };
+        let lim = T::LIM;
+        let Work { l, msg, q } = w;
         l.clear();
-        // `as` truncates (a vector instruction, where round() is a call
-        // per value) and saturates; -32768 is kept out so that a
-        // magnitude fits. Columns past the active row groups are all zero
-        // (`last`), so only the active ones are converted.
+        // Columns past the active row groups are all zero (`last`), so
+        // only the active ones are converted.
         let active = (kb + groups) * z;
-        l.extend(llr[..active].iter().map(|&v| ((v * scale) as i16).max(-LIM)));
-        l.resize(llr.len(), 0);
+        l.extend(llr[..active].iter().map(|&v| T::quant(v * scale)));
+        l.resize(llr.len(), T::ZERO);
+        // Checks are taken W at a time, a block of W lanes, so each row
+        // of an edge is padded to zp; the padding lanes are checks of
+        // their own that nothing reads.
+        let zp = z.div_ceil(W) * W;
         // check-to-variable messages, row group after row group, edge
-        // after edge; not cleared: the first iteration writes them before
-        // it reads them
+        // after edge; zero before the first iteration, so that it takes
+        // the variable values as they are (they lie within +-LIM)
         let edges: usize = rows.iter().map(|r| r.len()).sum();
-        msg.resize(edges * z, 0);
+        msg.clear();
+        msg.resize(edges * zp, T::ZERO);
         hard.resize(l.len(), 0);
-        // per row group, edge by edge over all Z checks at once: q holds
-        // the variable-to-check values of each edge, the rest is per check
+        // per row group: q holds each edge's variable values, rotated to
+        // the order of the checks
         let deg_max = self.rows.iter().map(|r| r.len()).max().unwrap_or(0);
-        q.resize(deg_max * z, 0);
-        // per check: the two smallest magnitudes and the sign parity (0 or
-        // -1); an edge whose magnitude equals the smallest takes the
-        // second (on a tie the two are equal, so either is right)
-        min1.resize(z, 0);
-        min2.resize(z, 0);
-        sign.resize(z, 0);
+        q.resize(deg_max * zp, T::ZERO);
         for it in 1..=max_iter {
             let mut at = 0;
             for row in rows {
-                let m = &mut msg[at * z..(at + row.len()) * z];
-                at += row.len();
-                min1.fill(LIM);
-                min2.fill(LIM);
-                sign.fill(0);
+                let deg = row.len();
+                let m = &mut msg[at * zp..(at + deg) * zp];
+                at += deg;
+                let q = &mut q[..deg * zp];
                 for (e, &(j, p)) in row.iter().enumerate() {
-                    let qe = &mut q[e * z..(e + 1) * z];
+                    let qe = &mut q[e * zp..e * zp + z];
                     let col = &l[j * z..(j + 1) * z];
                     // check r reads variable (r + p) mod z of column j
                     qe[..z - p].copy_from_slice(&col[p..]);
                     qe[z - p..].copy_from_slice(&col[..p]);
-                    let per = min1.iter_mut().zip(min2.iter_mut()).zip(sign.iter_mut());
-                    if it == 1 {
-                        for (&mut t, ((lo, hi), sg)) in qe.iter_mut().zip(per) {
-                            min_track(t, lo, hi, sg);
+                }
+                for c in (0..zp).step_by(W) {
+                    // per check of the block, kept in registers over the
+                    // edges: the two smallest magnitudes and the sign
+                    // parity (0 or -1); an edge whose magnitude equals the
+                    // smallest takes the second (on a tie the two are
+                    // equal, so either is right)
+                    let (mut lo, mut hi, mut sg) = ([lim; W], [lim; W], [T::ZERO; W]);
+                    for e in 0..deg {
+                        let o = e * zp + c;
+                        let qe: &[T; W] = q[o..o + W].try_into().unwrap();
+                        let me: &[T; W] = m[o..o + W].try_into().unwrap();
+                        for k in 0..W {
+                            // variable-to-check: the variable less this
+                            // check's last message
+                            let t = qe[k].sat_sub(me[k]).max(lim.neg());
+                            min_track(t, &mut lo[k], &mut hi[k], &mut sg[k]);
                         }
-                    } else {
-                        let me = &m[e * z..(e + 1) * z];
-                        for ((t, &mv), ((lo, hi), sg)) in qe.iter_mut().zip(me).zip(per) {
-                            *t = t.saturating_sub(mv).max(-LIM);
-                            min_track(*t, lo, hi, sg);
+                    }
+                    for e in 0..deg {
+                        let o = e * zp + c;
+                        let qe: &mut [T; W] = (&mut q[o..o + W]).try_into().unwrap();
+                        let me: &mut [T; W] = (&mut m[o..o + W]).try_into().unwrap();
+                        for k in 0..W {
+                            // the same value as in the first pass
+                            let t = qe[k].sat_sub(me[k]).max(lim.neg());
+                            // a select of values, not of places: one of two
+                            // indexed loads would not vectorise
+                            let (l1, h1) = (lo[k], hi[k]);
+                            let a = if t.abs_w() == l1 { h1 } else { l1 };
+                            let mag = a.sub_w(a.shr::<SHIFT>()).sub_w(offset).max(T::ZERO);
+                            let neg = sg[k].xor(t.sign()); // 0 or -1: the other edges' sign
+                            let mv = mag.xor(neg).sub_w(neg);
+                            me[k] = mv;
+                            qe[k] = t.sat_add(mv).max(lim.neg());
                         }
                     }
                 }
                 for (e, &(j, p)) in row.iter().enumerate() {
-                    let qe = &mut q[e * z..(e + 1) * z];
-                    let me = &mut m[e * z..(e + 1) * z];
-                    let per = min1.iter().zip(min2.iter()).zip(sign.iter());
-                    for ((t, mv), ((&lo, &hi), &sg)) in qe.iter_mut().zip(me.iter_mut()).zip(per) {
-                        let a = if t.wrapping_abs() == lo { hi } else { lo };
-                        let mag = a - (a >> 2); // x 0.75
-                        let neg = sg ^ (*t >> 15); // 0 or -1: the other edges' sign
-                        *mv = (mag ^ neg).wrapping_sub(neg);
-                        *t = t.saturating_add(*mv).max(-LIM);
-                    }
                     // and back: variable (r + p) mod z of column j from check r
+                    let qe = &q[e * zp..e * zp + z];
                     let col = &mut l[j * z..(j + 1) * z];
                     col[p..].copy_from_slice(&qe[..z - p]);
                     col[..p].copy_from_slice(&qe[z - p..]);
@@ -352,7 +478,7 @@ impl Code {
             }
             // the active row groups reach no column past their own parity
             for (h, &v) in hard[..(kb + groups) * z].iter_mut().zip(l.iter()) {
-                *h = (v < 0) as u8;
+                *h = (v < T::ZERO) as u8;
             }
             if self.check_with(hard, groups, acc) {
                 return Some((hard[..kb * z].to_vec(), it));
@@ -362,27 +488,218 @@ impl Code {
     }
 }
 
-/// Working memory of `Code::decode_with`.
+/// A fixed-point width of the decoder. Sums saturate, and values stay
+/// within +-`LIM` (the most negative value is kept out) so that a
+/// magnitude always fits.
+trait Fixed: Copy + Ord {
+    const ZERO: Self;
+    const LIM: Self;
+    /// mean |LLR| over the parity columns after scaling
+    const MEAN_Q: f32;
+    /// a scaled LLR to this width, saturated to +-`LIM`
+    fn quant(v: f32) -> Self;
+    fn sat_add(self, o: Self) -> Self;
+    fn sat_sub(self, o: Self) -> Self;
+    fn sub_w(self, o: Self) -> Self;
+    fn abs_w(self) -> Self;
+    fn neg(self) -> Self;
+    fn xor(self, o: Self) -> Self;
+    fn shr<const S: u32>(self) -> Self;
+    /// 0 or -1
+    fn sign(self) -> Self;
+}
+
+macro_rules! fixed {
+    ($t:ty, $mean_q:expr, $quant:expr) => {
+        impl Fixed for $t {
+            const ZERO: Self = 0;
+            const LIM: Self = <$t>::MAX;
+            const MEAN_Q: f32 = $mean_q;
+            #[inline(always)]
+            fn quant(v: f32) -> Self {
+                // The same value as `($quant(v) as $t).max(-MAX)` (NaN to
+                // 0, saturating, truncating), in vector instructions: the
+                // `as` casts handle NaN and range one value at a time.
+                // Clamped and truncated, x is a whole number with
+                // |x| < 2^22, so adding 1.5 * 2^23 puts it, exactly, in the
+                // low mantissa bits.
+                let m = <$t>::MAX as f32;
+                let x = $quant(v);
+                let x = if x.is_nan() { 0.0 } else { x.clamp(-m, m).trunc() };
+                ((x + 12_582_912.0).to_bits() as i32 - 0x4B40_0000) as $t
+            }
+            #[inline(always)]
+            fn sat_add(self, o: Self) -> Self {
+                self.saturating_add(o)
+            }
+            #[inline(always)]
+            fn sat_sub(self, o: Self) -> Self {
+                self.saturating_sub(o)
+            }
+            #[inline(always)]
+            fn sub_w(self, o: Self) -> Self {
+                self.wrapping_sub(o)
+            }
+            #[inline(always)]
+            fn abs_w(self) -> Self {
+                self.wrapping_abs()
+            }
+            #[inline(always)]
+            fn neg(self) -> Self {
+                self.wrapping_neg()
+            }
+            #[inline(always)]
+            fn xor(self, o: Self) -> Self {
+                self ^ o
+            }
+            #[inline(always)]
+            fn shr<const S: u32>(self) -> Self {
+                self >> S
+            }
+            #[inline(always)]
+            fn sign(self) -> Self {
+                self >> (<$t>::BITS - 1)
+            }
+        }
+    };
+}
+
+// 16 bits: `as` truncates (a vector instruction, where round() is a call
+// per value); with a mean of 512 the lost fraction does not matter.
+fixed!(i16, 512.0, |v: f32| v);
+// 8 bits: a mean of 6 leaves room above the mean before the sums saturate
+// at 127, which in offline sweeps gave the smallest loss (about 0.15 dB
+// against 16 bits, before the fallback); at that scale truncation would
+// bias every value towards 0, so values are rounded (half away from 0).
+fixed!(i8, 6.0, |v: f32| v + 0.5f32.copysign(v));
+
+/// Working memory of one width of the decoder.
+#[derive(Default)]
+struct Work<T> {
+    l: Vec<T>,
+    msg: Vec<T>,
+    q: Vec<T>,
+}
+
+/// Working memory of `Code::decode_with`, and the state of its choice
+/// of decoder; keep one per decoding thread.
 #[derive(Default)]
 pub struct Scratch {
-    l: Vec<i16>,
-    msg: Vec<i16>,
-    q: Vec<i16>,
-    min1: Vec<i16>,
-    min2: Vec<i16>,
-    sign: Vec<i16>,
+    w8: Work<i8>,
+    w16: Work<i16>,
     hard: Vec<u8>,
     acc: Vec<u8>,
+    pick: Pick,
+    /// what the decodes did, for benchmarks and logs
+    pub counts: Counts,
+}
+
+/// Decodes by path since the `Scratch` was made.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    /// blocks that tried the 8-bit decoder first
+    pub tried8: u64,
+    /// of those, blocks it did not decode (decoded again in 16 bits)
+    pub failed8: u64,
+    /// of the failures, blocks whose syndrome cleared but whose CRC did not
+    pub wrong8: u64,
+    /// blocks that went straight to the 16-bit decoder
+    pub skipped8: u64,
+    /// iterations run, both widths (`max_iter` for each failed attempt)
+    pub iters: u64,
+}
+
+/// Whether a block tries the 8-bit decoder first: a running failure rate
+/// of the 8-bit decoder over recent blocks of one shape (base graph, Z,
+/// active row groups, so in effect one MCS and allocation). The rates of
+/// the last `SHAPES` shapes are kept, so blocks of mixed shapes on one
+/// thread (the MCS changing slot to slot, system information between
+/// user data) each keep their own; a new shape takes the place of the
+/// one used least recently and starts afresh.
+///
+/// The 8-bit pass costs about 0.7 of a 16-bit one per iteration (dev
+/// bench, pinned). A block it decodes saves about 0.3 of its iterations;
+/// a block it cannot decode wastes all `max_iter` of them. With about 7
+/// iterations on a good block and 25 on a failure, trying first pays
+/// while fewer than about 1 block in 9 fails, so the attempt is skipped
+/// above 1 in 8. Only 8-bit outcomes count: near the highest MCS the
+/// 8-bit decoder fails far more often than the 16-bit one, so a 16-bit
+/// success says little about it. While skipping, 1 block in 16 still
+/// tries it, so that the rate follows the channel back up (after a long
+/// run of failures, about 500 blocks of a shape).
+#[derive(Default)]
+struct Pick {
+    slots: [PickSlot; Pick::SHAPES],
+    /// the slot of the last `try8`, which `note` updates
+    cur: usize,
+    /// use counter, for the least recently used slot
+    clock: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PickSlot {
+    shape: Option<(Bg, usize, usize)>,
+    /// failure rate, 1 << 12 = every block
+    fail: u16,
+    /// blocks skipped since the last 8-bit attempt
+    skipped: u8,
+    /// `Pick::clock` at the last use
+    used: u32,
+}
+
+impl Pick {
+    const SHAPES: usize = 4;
+    const ONE: i32 = 1 << 12;
+    /// weight of the newest outcome: 1/16
+    const SHIFT: u32 = 4;
+    const SKIP_ABOVE: u16 = (Self::ONE / 8) as u16;
+    const PROBE: u8 = 16;
+
+    fn try8(&mut self, shape: (Bg, usize, usize)) -> bool {
+        self.clock = self.clock.wrapping_add(1);
+        self.cur = match self.slots.iter().position(|t| t.shape == Some(shape)) {
+            Some(i) => i,
+            None => {
+                let i = (0..Self::SHAPES).min_by_key(|&i| self.slots[i].used).unwrap_or(0);
+                self.slots[i] = PickSlot { shape: Some(shape), ..PickSlot::default() };
+                i
+            }
+        };
+        let t = &mut self.slots[self.cur];
+        t.used = self.clock;
+        if t.fail <= Self::SKIP_ABOVE {
+            return true;
+        }
+        t.skipped += 1;
+        if t.skipped == Self::PROBE {
+            t.skipped = 0;
+            return true;
+        }
+        false
+    }
+
+    /// The outcome of an 8-bit attempt, for the shape of the last `try8`.
+    fn note(&mut self, failed: bool) {
+        let t = &mut self.slots[self.cur];
+        let f = t.fail as i32;
+        let x = if failed { Self::ONE } else { 0 };
+        t.fail = (f + ((x - f) >> Self::SHIFT)) as u16;
+    }
+
+    #[cfg(test)]
+    fn fail(&self) -> u16 {
+        self.slots[self.cur].fail
+    }
 }
 
 /// One edge into a check's running state: the two smallest magnitudes
 /// and the sign parity (0 or -1).
 #[inline(always)]
-fn min_track(t: i16, lo: &mut i16, hi: &mut i16, sg: &mut i16) {
-    let a = t.wrapping_abs();
+fn min_track<T: Fixed>(t: T, lo: &mut T, hi: &mut T, sg: &mut T) {
+    let a = t.abs_w();
     *hi = (*hi).min(a.max(*lo));
     *lo = (*lo).min(a);
-    *sg ^= t >> 15;
+    *sg = sg.xor(t.sign());
 }
 
 /// acc[r] ^= col[(r + p) mod z] for r in 0..z: one edge of a row group.
@@ -505,6 +822,55 @@ mod tests {
     /// per iteration (noise only, so all 25 run), the syndrome check
     /// alone, and a decode that converges. Not a check: run with
     /// `--ignored --nocapture`.
+    /// The vector form of `quant` gives what the plain casts give.
+    #[test]
+    fn quant_matches_the_casts() {
+        let mut vals = vec![
+            0.0f32,
+            -0.0,
+            0.5,
+            -0.5,
+            0.49999997,
+            -0.49999997,
+            1.5,
+            -1.5,
+            126.5,
+            -126.5,
+            127.0,
+            -127.0,
+            127.5,
+            -127.5,
+            128.0,
+            -128.0,
+            -128.5,
+            1e9,
+            -1e9,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            32766.5,
+            32767.0,
+            -32767.5,
+            -32768.0,
+            -32769.0,
+            40000.0,
+            1e-30,
+            -1e-30,
+        ];
+        let mut x = 0x1234_5678u32;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            vals.push((x as f32 / u32::MAX as f32 - 0.5) * 80_000.0);
+            vals.push((x as f32 / u32::MAX as f32 - 0.5) * 300.0);
+        }
+        for &v in &vals {
+            assert_eq!(<i8 as Fixed>::quant(v), ((v + 0.5f32.copysign(v)) as i8).max(-i8::MAX), "i8 {v}");
+            assert_eq!(<i16 as Fixed>::quant(v), (v as i16).max(-i16::MAX), "i16 {v}");
+        }
+    }
+
     #[test]
     #[ignore]
     fn bench_decode_bg1() {
@@ -653,6 +1019,160 @@ mod tests {
             let buf = rate_recover(&llr, k, n_cb, qm, z, code.n_vars(), (k_prime - 2 * z)..(bg.kb() * z - 2 * z), 50.0);
             let (got, _) = code.decode(&buf, 25).unwrap_or_else(|| panic!("rv {rv} does not decode"));
             assert_eq!(&got[..k_prime], &c[..k_prime], "rv {rv}");
+        }
+    }
+
+    /// Gaussian noise of deviation `sigma`, Box-Muller over xorshift.
+    fn gauss(n: usize, sigma: f32, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        let mut u = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        (0..n)
+            .map(|_| {
+                let (a, b) = (u(), u());
+                ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32 * sigma
+            })
+            .collect()
+    }
+
+    /// An 8-bit codeword that fails the caller's check is decoded again
+    /// in 16 bits and counted as a failure of the 8-bit path; the
+    /// iteration count covers both decodes.
+    #[test]
+    fn wrong_8_bit_codeword_gets_the_16_bit_decode() {
+        let (bg, z) = (Bg::Two, 64);
+        let code = Code::new(bg, z);
+        let c = bits(bg.kb() * z, 5);
+        let d = code.encode(&c);
+        let mut l = vec![0f32; code.n_vars()];
+        for k in 2 * z..code.n_vars() {
+            l[k] = if d[k - 2 * z] == 0 { 4.0 } else { -4.0 };
+        }
+        let mut sc = Scratch::default();
+        let (b, it) = code.decode_checked(&l, 25, &mut sc, |_| true).expect("clean block");
+        assert_eq!(b, c);
+        assert_eq!((sc.counts.tried8, sc.counts.failed8, sc.counts.wrong8), (1, 0, 0));
+        assert_eq!(sc.counts.iters, it as u64);
+        let mut sc = Scratch::default();
+        let (b, it16) = code.decode_checked(&l, 25, &mut sc, |_| false).expect("16-bit result, unchecked");
+        assert_eq!(b, c);
+        assert_eq!((sc.counts.tried8, sc.counts.failed8, sc.counts.wrong8), (1, 1, 1));
+        assert_eq!(sc.counts.iters, (it + it16) as u64);
+    }
+
+    /// The 8-bit first path decodes every block the 16-bit decoder alone
+    /// decodes, to the same bits, near and below the waterfall where the
+    /// 8-bit decoder fails often and the fallback runs.
+    #[test]
+    fn fallback_decodes_what_16_bit_decodes() {
+        let mut tried = 0;
+        for (bg, z, rate_cols) in [(Bg::One, 96, 44), (Bg::Two, 64, 20)] {
+            let code = Code::new(bg, z);
+            let c = bits(bg.kb() * z, 21);
+            let d = code.encode(&c);
+            let sent = rate_cols * z; // the 2Z punctured, then E bits
+            let mut sc = Scratch::default();
+            let mut w = Work::<i16>::default();
+            let (mut hard, mut acc) = (vec![], vec![]);
+            for (i, sigma) in
+                [0.80f32, 0.85, 0.90, 0.95].into_iter().flat_map(|s| std::iter::repeat_n(s, 12)).enumerate()
+            {
+                let nz = gauss(sent, sigma, 1000 + i as u64);
+                let mut l = vec![0f32; code.n_vars()];
+                for k in 2 * z..sent {
+                    let x = if d[k - 2 * z] == 0 { 1.0 } else { -1.0 };
+                    l[k] = 2.0 * (x + nz[k]) / (sigma * sigma);
+                }
+                let r16 = code.layered(&l, code.groups(&l), 25, &mut w, &mut hard, &mut acc);
+                let r = code.decode_with(&l, 25, &mut sc);
+                if let Some((b, _)) = &r16 {
+                    assert_eq!(r.as_ref().map(|x| &x.0), Some(b), "{bg:?} sigma {sigma} block {i}");
+                }
+                if let Some((b, _)) = &r {
+                    assert_eq!(b, &c, "{bg:?} sigma {sigma} block {i}");
+                }
+            }
+            assert!(sc.counts.failed8 > 0 && sc.counts.failed8 < sc.counts.tried8, "{bg:?} {:?}", sc.counts);
+            tried += sc.counts.tried8;
+        }
+        assert!(tried > 0);
+    }
+
+    /// The 8-bit attempt stops after a run of failures, is probed 1
+    /// block in 16 meanwhile, comes back once probes decode, every new
+    /// shape starts with it, and shapes taking turns keep their own rates.
+    #[test]
+    fn pick_skips_while_blocks_fail() {
+        let (a, b) = ((Bg::One, 384, 30), (Bg::One, 384, 20));
+        let mut p = Pick::default();
+        assert!(p.try8(a));
+        p.note(true);
+        assert!(p.try8(a), "one failure in a fresh shape keeps trying");
+        p.note(true);
+        assert!(p.try8(a), "two too");
+        p.note(true);
+        // skipping now; count the probes over 160 blocks, all failing
+        let tries = (0..160)
+            .filter(|_| {
+                p.try8(a) && {
+                    p.note(true);
+                    true
+                }
+            })
+            .count();
+        assert_eq!(tries, 10);
+        assert!(p.try8(b), "another shape starts afresh");
+        for _ in 0..30 {
+            p.note(true);
+        }
+        // probes that decode bring it back
+        let mut n = 0;
+        while n < 1000 {
+            n += 1;
+            if p.try8(b) {
+                p.note(false);
+                if p.fail() <= Pick::SKIP_ABOVE {
+                    break;
+                }
+            }
+        }
+        assert!((300..=700).contains(&n), "{n} blocks to come back");
+        // shapes taking turns keep their own rates: `a` is still skipped
+        // (mostly) after `b` came back, and up to 4 shapes are kept
+        let c = (Bg::Two, 96, 10);
+        let tries_a = (0..32)
+            .filter(|_| {
+                let t = p.try8(a);
+                p.try8(b);
+                p.try8(c);
+                t
+            })
+            .count();
+        assert!(tries_a <= 3, "{tries_a} tries of a failing shape among others");
+        let mut p = Pick::default();
+        for _ in 0..3 {
+            assert!(p.try8(a));
+            p.note(true);
+        }
+        assert!(!p.try8(a), "a is skipped");
+        for s in [b, c, (Bg::Two, 96, 12)] {
+            assert!(p.try8(s));
+        }
+        assert!(!p.try8(a), "4 shapes in turn: a keeps its rate");
+        p.try8((Bg::Two, 96, 14));
+        p.try8(b);
+        p.try8(c);
+        p.try8((Bg::Two, 96, 12));
+        assert!(p.try8(a), "used least recently, a was put out and starts afresh");
+        // a failure rate of 1 in 20 never stops it
+        let mut p = Pick::default();
+        for i in 0..1000 {
+            assert!(p.try8(a), "block {i}");
+            p.note(i % 20 == 0);
         }
     }
 }

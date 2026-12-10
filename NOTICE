@@ -26,3 +26,17 @@ Third-party text, not covered by the above:
   It is reproduced unmodified apart from the extraction: only the
   ASN1START/ASN1STOP text of the NR-RRC-Definitions module, with tabs
   turned into spaces and typographic dashes and spaces into plain ASCII.
+
+Third-party software used, not included in this repository:
+
+- libzmq (ZeroMQ), Mozilla Public License 2.0. The binaries link the
+  system's libzmq dynamically through its C API (src/zmq.rs); no libzmq
+  source is in this repository. The Docker images install it from the
+  Ubuntu archive (libzmq3-dev to build, libzmq5 to run), whose source
+  package carries its licence and source. MPL-2.0 permits linking from
+  software under other licences, the AGPL included; changes to libzmq
+  itself would stay under the MPL.
+- The demo (demo/) builds or pulls the 5G core (Open5GS), the gNB (ocudu),
+  the subscriber database (MongoDB) and ROS 2 Jazzy with its demo
+  packages, each under its own licence. None of their code is in this
+  repository, and none is linked into the rust-ue binaries.

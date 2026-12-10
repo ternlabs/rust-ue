@@ -9,7 +9,8 @@
 //! recorded slot by slot. The cases: a contention resolution that wins,
 //! then T300 and a fresh attach whose Msg4 reuses the HARQ process and NDI
 //! (TS 38.331 §5.3.3.7, TS 38.321 §5.12); one that loses (TS 38.321
-//! §5.1.5); and a long run whose memory must stay bounded.
+//! §5.1.5); another UE's Msg4 in the same cell, which ours must not see;
+//! and a long run whose memory must stay bounded.
 
 use crate::attach::{Attach, Common, Pdsch};
 use crate::mac::harq::{Path, Rx};
@@ -155,7 +156,7 @@ fn ue_slot(s: &mut Session, dm: &mut Demod, cs: &Coreset, x: &[C32], now: u32, r
         skip: &[],
     };
     let rx = pdsch::css_receive(dm, x, &args).ok()?;
-    let (r, path) = s.dl.entry(d.harq).or_default().receive(d.ndi, &rx.dl, &rx.llr, 25);
+    let (r, path) = s.dl.entry(d.harq).or_default().receive(d.ndi, &rx.dl, &rx.llr, crate::phy::pdsch::max_iter());
     let subs = match r {
         Rx::New(b) => Some(mac::parse_dlsch(&pdsch::to_bytes(&b)).expect("MAC PDU")),
         Rx::Dup => Some(vec![]),
@@ -245,6 +246,36 @@ fn msg4_for_another_ue_loses_the_contention() {
     }
     assert_eq!(s.failed(130), Some(Cause::ContentionLost));
     assert_eq!(ul, vec![(106, "msg3")], "no HARQ-ACK for a lost contention");
+}
+
+#[test]
+fn another_ues_msg4_never_reaches_our_attach() {
+    // two UEs in one cell: the other UE's Msg4 (DCI CRC scrambled with its
+    // TC-RNTI, TS 38.212 §7.3.2) is no PDCCH hit for ours, so our attach
+    // neither loses the contention nor sends a HARQ-ACK for it; our own
+    // Msg4 later still wins
+    let cs = coreset();
+    let mut dm = Demod::new();
+    let ccch = [1, 2, 3, 4, 5, 6];
+    let mut s = session(ccch);
+    let mut ul = Vec::new();
+    for now in 100..130 {
+        if now == 100 {
+            s.att.as_mut().unwrap().on_rar(now, &rar(TC_RNTI), &common()).unwrap();
+        }
+        if now == 110 {
+            let x = gnb_slot(&cs, now, TC_RNTI + 1, &dci(0, 0, 5, &cs), &conres_pdu([6, 5, 4, 3, 2, 1]));
+            assert_eq!(ue_slot(&mut s, &mut dm, &cs, &x, now, TC_RNTI), None);
+        }
+        if now == 112 {
+            let x = gnb_slot(&cs, now, TC_RNTI, &dci(0, 0, 5, &cs), &conres_pdu(ccch));
+            assert_eq!(ue_slot(&mut s, &mut dm, &cs, &x, now, TC_RNTI), Some(Path::Toggled));
+        }
+        ul_slot(&mut s, now, &mut ul);
+    }
+    assert_eq!(s.failed(130), None);
+    assert_eq!(s.att.as_ref().unwrap().conres, Some(112));
+    assert_eq!(ul, vec![(106, "msg3"), (116, "ack")]);
 }
 
 #[test]

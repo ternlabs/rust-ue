@@ -32,6 +32,7 @@ use rue::phy::pdsch::{self, CssArgs, CssRx, RxStats};
 use rue::phy::prach;
 use rue::phy::slots::Slot;
 use rue::phy::ssb;
+use rue::ra::{Pick, Ra};
 use rue::rf::{serve_ul, Burst, StreamClock};
 use rue::rlm::Rlm;
 use rue::rrc::cell_group;
@@ -50,11 +51,12 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 usage: rue-sniff (--in DIR | --dl ADDR [--ul-bind ADDR] [--ul-lead N] [--timeout-ms MS])
-                 [--ms MS] [--give-up-ms MS] [--min-corr X] [--dump] [--dl-arfcn N] [--ssb-arfcn N]
+                 [--ms MS] [--give-up-ms MS] [--min-corr X] [--dump] [--events PATH] [--dl-arfcn N] [--ssb-arfcn N]
                  [--pdcch-list N] [--pdcch-gate X]
                  [--prach N [--prach-index P] [--prach-rms X] [--prach-gap-ms MS] [--prach-start-ms MS]
                   [--ta-offset-samples S] [--ta-max T]]
-                 [--attach [--ul-amp X] [--ul-f0-hz F|sib1] [--random-id N] [--msin D]
+                 [--attach [--ul-amp X] [--ul-f0-hz F|sib1] [--random-id N] [--seed N] [--msin D]
+                  [--follow-others]
                   [--k HEX (--opc HEX | --op HEX) [--dnn NAME [--sst N]
                   [--ping N [--ping-every-ms MS] [--ping-dst A.B.C.D]]
                   [--tun NAME [--tun-mtu M] [--tun-route CIDR]...]]]
@@ -86,20 +88,43 @@ usage: rue-sniff (--in DIR | --dl ADDR [--ul-bind ADDR] [--ul-lead N] [--timeout
                   session's address /32, MTU M (default 1400) and each
                   --tun-route, set it up, and carry its IPv4 packets over
                   the DRB both ways. With --ping too, the in-process echo
-                  replies stay in-process and everything else goes to NAME
+                  replies stay in-process and everything else goes to NAME.
+                  After a --recover attach at the same address the address
+                  is not set again (a host behind the UE may hold it)
   --recover       with --attach: when the connection is gone, go back to idle
-                  and attach again from the start (new random identity, initial
-                  registration, new PDU session; not RRC re-establishment): on
+                  and connect again (not RRC re-establishment). A UE that holds
+                  a 5G-GUTI and a NAS security context comes back with its
+                  5G-S-TMSI and a protected mobility registration update that
+                  keeps its PDU session (no new authentication unless the
+                  network asks); otherwise, or after a reject, a new random
+                  identity, initial registration and new PDU session. On
                   RRCRelease, RLC max retransmissions, contention lost, T300
                   expiry (SIB1), or T310 expiry. T310 runs on radio link
                   monitoring of the CSI-RS SNR: out-of-sync below --rlm-qout-db (default
                   -8), in-sync above --rlm-qin-db (default -6), with
                   SIB1's T310, N310 and N311. A random access whose preambles
                   all went unanswered is tried again MS later (default 1000)
+  --recover-fresh with --recover: always the initial registration
+  --seed N        with --attach: the UE's random choices (the RRCSetupRequest
+                  identity unless --random-id, the preambles, the backoff)
+                  come from the MSIN and N (default 0), so a run with the
+                  same seed repeats them
+  --follow-others with --attach: also decode the UEs that other RARs name
+                  (default: only this UE's own TC-RNTI and C-RNTI)
+  --events PATH   write the run's events to PATH: `ev slot=S kind=K ...` (the
+                  random access, attach, RRC and NAS steps, TUN up, in stream
+                  slots) and every 1000 slots `clock slot=S samples=N
+                  wall_ns=W`, the stream position against the wall clock
   --dump          print every field of the RRCSetup and its CellGroupConfig
   --prach N       live, with --ul-bind: send N preambles, one per occasion at
-                  least --prach-gap-ms apart (default 600), preamble index P
-                  (default 41), RMS X of full scale (default 0.05), each
+                  least --prach-gap-ms apart (default 600; with --attach 0:
+                  one attempt at a time, the next after the last one failed
+                  and its backoff, §5.1.4, §5.1.5), preamble index P:
+                  a number, random (one of SIB1's contention-based preambles
+                  each time, TS 38.321 §5.1.2) or P+random (P first, then
+                  random); default random with --attach, else 41. A RAR's
+                  Backoff Indicator holds the next preamble back after an
+                  unanswered one (§5.1.4). RMS X of full scale (default 0.05), each
                   started S samples early (N_TA,offset; default sib1: from
                   SIB1's n-TimingAdvanceOffset),
                   the first one --prach-start-ms (default 0) after the cell is found
@@ -152,7 +177,63 @@ macro_rules! say {
     };
 }
 
-/// Write the buffered lines to stdout.
+thread_local! {
+    /// --events: the file and the slot's event lines, written with OUT.
+    static EV: std::cell::RefCell<Option<(std::fs::File, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One event of the --events file: `ev slot=S kind=K[ detail]`, S the
+/// stream slot (virtual time). The lines record what happened when in
+/// stream time, so a run paced at k < 1 can be compared with one at k = 1.
+macro_rules! ev {
+    ($slot:expr, $kind:expr) => {
+        EV.with_borrow_mut(|e| {
+            if let Some((_, b)) = e {
+                let _ = std::fmt::Write::write_fmt(b, format_args!("ev slot={} kind={}\n", $slot, $kind));
+            }
+        })
+    };
+    ($slot:expr, $kind:expr, $($t:tt)+) => {
+        EV.with_borrow_mut(|e| {
+            if let Some((_, b)) = e {
+                let _ = std::fmt::Write::write_fmt(b, format_args!("ev slot={} kind={} ", $slot, $kind));
+                let _ = std::fmt::Write::write_fmt(b, format_args!($($t)+));
+                b.push('\n');
+            }
+        })
+    };
+}
+
+fn ev_on() -> bool {
+    EV.with_borrow(|e| e.is_some())
+}
+
+/// An event from a log line `w1 w2 [w3 ...]`: kind `w1_w2`, the slot from a
+/// `slot=N` word when `slot` is None, the detail the first other `k=v` word.
+fn ev_line(slot: Option<u32>, l: &str) {
+    if !ev_on() {
+        return;
+    }
+    let mut w = l.split(' ');
+    let (Some(a), Some(b)) = (w.next(), w.next()) else { return };
+    let mut at = slot;
+    let mut detail = None;
+    for t in w {
+        match t.strip_prefix("slot=") {
+            Some(v) if at.is_none() => at = v.parse().ok(),
+            Some(_) => {}
+            None if detail.is_none() && t.contains('=') => detail = Some(t),
+            None => {}
+        }
+    }
+    let Some(at) = at else { return };
+    match detail {
+        Some(d) => ev!(at, format_args!("{a}_{b}"), "{d}"),
+        None => ev!(at, format_args!("{a}_{b}")),
+    }
+}
+
+/// Write the buffered lines to stdout (and the events to their file).
 fn out_flush() {
     OUT.with_borrow_mut(|b| {
         if !b.is_empty() {
@@ -161,7 +242,15 @@ fn out_flush() {
             let _ = o.flush();
             b.clear();
         }
-    })
+    });
+    EV.with_borrow_mut(|e| {
+        if let Some((f, b)) = e {
+            if !b.is_empty() {
+                let _ = f.write_all(b.as_bytes());
+                b.clear();
+            }
+        }
+    });
 }
 
 fn main() -> ExitCode {
@@ -205,7 +294,7 @@ fn css_pdsch(
     // a duplicate (TS 38.321 §5.3.2.2) comes back as no bytes and Path::Duplicate
     let (bits, n, path) = match harq {
         Some((h, ndi)) => {
-            let (rx, path) = h.receive(ndi, &d, &llr, 25);
+            let (rx, path) = h.receive(ndi, &d, &llr, rue::phy::pdsch::max_iter());
             let bits = match rx {
                 Rx::New(b) => Some(b),
                 Rx::Dup => Some(vec![]),
@@ -213,7 +302,7 @@ fn css_pdsch(
             };
             (bits, h.n(), Some(path))
         }
-        None => (d.decode(&llr, 25), 1, None),
+        None => (d.decode(&llr, rue::phy::pdsch::max_iter()), 1, None),
     };
     prof.ldpc += t.elapsed();
     let bits = bits.ok_or(format!(
@@ -306,11 +395,14 @@ fn abs_slot(wraps: u32, sfn: u16, n: usize) -> u32 {
 /// the rest is margin for a slow slot loop.
 const PRACH_AHEAD: u32 = 20;
 
-/// One preamble sent: its occasion (absolute slot), RA-RNTI, the RAR's TA.
+/// One preamble sent: its occasion (absolute slot), RA-RNTI, index, the
+/// RAR's TA, and whether its window ran out unanswered.
 struct Sent {
     slot: u32,
     ra_rnti: u16,
+    preamble: u8,
     ta: Option<u16>,
+    failed: bool,
 }
 
 /// The format 0 waveform of preamble `index` for the cell, at 11.52 Msps.
@@ -323,13 +415,14 @@ fn prach_setup(c: &Cell, index: u8, rms: f32) -> Result<Vec<C32>, String> {
     let first = r.first_bin(0);
     let n_cs = r.n_cs()?;
     say!(
-        "prach_cfg config={} root={} ncs={} msg1_fs={} preamble={index} u={u} c_v={c_v} k1={} first_bin={first} n_u={n_u} n_cp={n_cp} rms={rms} ra_window={}",
+        "prach_cfg config={} root={} ncs={} msg1_fs={} preamble={index} u={u} c_v={c_v} k1={} first_bin={first} n_u={n_u} n_cp={n_cp} rms={rms} ra_window={} conres_timer={}",
         r.config_index,
         r.root,
         n_cs,
         r.msg1_frequency_start,
         r.k1(0),
-        c.ra_window
+        c.ra_window,
+        c.ra_conres_timer
     );
     Ok(prach::waveform(&y, first, n_u, n_cp, rms))
 }
@@ -372,6 +465,7 @@ impl UlTx {
         let Some(u) = &self.serve else { return };
         for l in x.log.drain(..) {
             say!("{l}");
+            ev_line(None, &l);
         }
         for tx in x.take(upto) {
             if tx.slot <= now {
@@ -567,6 +661,7 @@ impl TunLink {
                 return;
             };
             self.src = Some(ip);
+            ev!(now, "tun_up");
             say!(
                 "tun up slot={now} dev={} addr={} mtu={} routes=[{}]",
                 self.tun.name,
@@ -574,11 +669,7 @@ impl TunLink {
                 self.mtu,
                 self.routes.join(",")
             );
-            let mut cmds = rue::tun::ip_commands(&self.tun.name, ip, self.mtu, &self.routes);
-            if let Some(old) = self.old_src.take().filter(|o| *o != ip) {
-                let a = format!("{}/32", dotted(old));
-                cmds.insert(0, ["addr", "del", &a, "dev", &self.tun.name].map(String::from).to_vec());
-            }
+            let cmds = rue::tun::ip_commands(&self.tun.name, ip, self.old_src.take(), self.mtu, &self.routes);
             self.cfg = Some(rue::tun::configure(cmds));
         }
         if self.cfg.as_ref().is_some_and(|h| h.is_finished()) {
@@ -622,7 +713,8 @@ impl TunLink {
     }
 
     /// A new attach is under way: the next PDU session configures the device
-    /// again, and drops the old address when the new one differs.
+    /// again; the address changes only when the new one differs
+    /// (`rue::tun::ip_commands`).
     fn reattach(&mut self) {
         self.old_src = self.src.take().or(self.old_src);
     }
@@ -656,13 +748,24 @@ fn hex16(name: &str, h: &str) -> Result<[u8; 16], String> {
     b.and_then(|v| v.try_into().ok()).ok_or(format!("--{name}: 32 hex digits"))
 }
 
-/// The DL-DCCH messages SRB1 delivered: decoded, the NAS ones handed to
-/// 5GMM, its answers queued as ULInformationTransfer.
+/// The DL-DCCH messages SRB1 and SRB2 delivered: decoded, the NAS ones
+/// handed to 5GMM, the answers queued on the SRB `Conn` picks (SRB2 is set
+/// up before its first PDU is queued).
 fn dcch_step(x: &mut Attach, c: &mut Conn, m: &mut Mm, now: u32, err: &mut Vec<String>) {
     for sdu in std::mem::take(&mut x.dcch_in) {
         let (rb, mb) = (c.log.len(), m.log.len());
-        match c.on_dcch(&sdu, &mut x.pdcp, m) {
-            Ok(pdus) => pdus.into_iter().for_each(|p| x.rlc.push(p)),
+        let res = c.on_dcch(&sdu, &mut x.pdcp, x.srb2.as_mut().map(|b| &mut b.pdcp), m);
+        if let Some((s, p)) = c.new_srb2.take() {
+            x.add_srb2(s, p);
+        }
+        match res {
+            Ok(pdus) => {
+                for (srb, p) in pdus {
+                    if !x.push_srb(srb, p) {
+                        err.push(format!("dl_dcch slot={now} srb{srb} not set up"));
+                    }
+                }
+            }
             Err(e) => err.push(format!("dl_dcch slot={now} {e} bytes={}", hex(&sdu))),
         }
         if let Some(b) = c.new_drb.take() {
@@ -673,8 +776,10 @@ fn dcch_step(x: &mut Attach, c: &mut Conn, m: &mut Mm, now: u32, err: &mut Vec<S
         }
         for l in c.log[rb..].iter().chain(&m.log[mb..]) {
             say!("{l} slot={now}");
+            ev_line(Some(now), l);
         }
         say!("nas slot={now} state={:?} as_secure={}", m.state, c.as_secure);
+        ev!(now, "nas", "state={:?} as_secure={}", m.state, c.as_secure);
         if c.released && x.ded.is_some() {
             x.release(now);
         }
@@ -685,7 +790,10 @@ fn dcch_step(x: &mut Attach, c: &mut Conn, m: &mut Mm, now: u32, err: &mut Vec<S
 struct Opts {
     dump: bool,
     attach_on: bool,
+    /// with --attach, also follow the UEs other RARs name
+    follow_others: bool,
     recover: bool,
+    recover_fresh: bool,
     min_corr: f32,
     prach_n: usize,
     ul_f0: Option<u64>,
@@ -695,7 +803,6 @@ struct Opts {
     sst: u8,
     /// K and OPc
     usim: Option<([u8; 16], [u8; 16])>,
-    prach_index: u8,
     prach_rms: f32,
     prach_gap_ms: u32,
     prach_start_ms: u64,
@@ -807,8 +914,11 @@ struct Run {
     last_sched: (u64, u64),
     wraps: u32,
     last_sfn: Option<u16>,
-    /// The preamble waveform once SIB1 is in, and what was sent
-    prach_wave: Option<Vec<C32>>,
+    /// N_TA,offset taken from SIB1; the next preamble and its waveform
+    /// (one at a time: about 110 kB each); what was sent
+    prach_ta_done: bool,
+    prach_wave: Option<(u8, Vec<C32>)>,
+    ra: Ra,
     sent: Vec<Sent>,
     prach_err: Option<String>,
     prof: Prof,
@@ -828,8 +938,9 @@ impl Run {
         self.prof.slots += 1;
         if self.prof.slots == 1000 {
             let c = self.search.take_counts();
+            let [cb, cb_it, cb_t8, cb_f8, cb_w8, cb_fail] = rue::phy::pdsch::take_cb_stats();
             say!(
-                "{} pdcch_cands={} pdcch_sc={} pdcch_list={} pdcch_list_ok={} pdcch_busy={} pdcch_over={} pdcch_gated={}",
+                "{} pdcch_cands={} pdcch_sc={} pdcch_list={} pdcch_list_ok={} pdcch_busy={} pdcch_over={} pdcch_gated={} cb={cb} cb_iters={cb_it} cb_tried8={cb_t8} cb_failed8={cb_f8} cb_wrong8={cb_w8} cb_failed={cb_fail}",
                 self.prof.take(),
                 c.cands,
                 c.sc,
@@ -839,9 +950,35 @@ impl Run {
                 c.over_budget,
                 c.gated
             );
+            // per aggregation level; level 2^i, only those searched
+            let mut al = String::new();
+            for (i, x) in c.by_al.iter().enumerate().filter(|x| x.1.cands > 0) {
+                let n = 1 << i;
+                al += &format!(
+                    "al{n}_cands={} al{n}_pass={} al{n}_busy={} al{n}_list_ok={} ",
+                    x.cands, x.pass, x.busy, x.list_ok
+                );
+            }
+            if !al.is_empty() {
+                say!("prof_al {}", al.trim_end());
+            }
         }
         let t_l2 = Instant::now();
         let now = self.slot_start(s);
+        if self.n.slots_seen % 1000 == 1 && ev_on() {
+            // the stream clock against the wall, every 1000 slots: what a
+            // paced run's k was (logged only; nothing here reads it)
+            let wall_ns =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            EV.with_borrow_mut(|e| {
+                if let Some((_, b)) = e {
+                    let _ = std::fmt::Write::write_fmt(
+                        b,
+                        format_args!("clock slot={now} samples={} wall_ns={wall_ns}\n", s.pos),
+                    );
+                }
+            });
+        }
         self.dcch(now);
         self.recovery(now)?;
         let t_ul = Instant::now();
@@ -943,7 +1080,40 @@ impl Run {
             ses.rlm.as_ref().map_or(0, |r| r.t310_starts),
             ses.mm.as_ref().map(|m| &m.state)
         );
-        let (a, m) = self.o.new_attach((self.o.random_id + ses.recoveries + 1) & ((1 << 39) - 1))?;
+        ev!(now, "recover", "cause={cause}");
+        // TS 38.321 §5.1.5: a lost contention resolution waits a backoff
+        // drawn from the last BI
+        // and stays in the same procedure, PREAMBLE_BACKOFF kept; any other
+        // cause starts a new one (§5.1.1)
+        if cause == "contention-lost" {
+            let wait = self.ra.failed(now);
+            say!("ra_fail slot={now} cause=contention-lost backoff_wait={wait} hold_until={}", self.ra.hold_until());
+            ev!(now, "ra_fail", "cause=contention-lost wait={wait}");
+        } else {
+            self.ra.new_procedure();
+        }
+        let random_id = (self.o.random_id + ses.recoveries + 1) & ((1 << 39) - 1);
+        // TS 24.501 §5.5.1.3.2 f: with a 5G-GUTI and a NAS security context
+        // kept, a mobility registration update; else an initial registration
+        let kept = if self.o.recover_fresh { None } else { self.ses.mm.take() };
+        let (a, m) = match kept {
+            Some(mut m) => match (m.recover(), m.guti) {
+                (Some(nas), Some(g)) => {
+                    let t = g.s_tmsi();
+                    let ccch = rue::rrc::ul::setup_request_s_tmsi(t, rue::rrc::ul::CAUSE_MO_SIGNALLING);
+                    if let Some(l) = m.log.last() {
+                        say!("{l} slot={now}");
+                        ev_line(Some(now), l);
+                    }
+                    say!("attach start s_tmsi_part1 ccch={} nas={}", hex(&ccch), nas.len());
+                    let mut a = Attach::new(ccch, nas);
+                    a.s_tmsi_part2 = Some(rue::rrc::ul::s_tmsi_part2(t));
+                    (a, Some(m))
+                }
+                _ => self.o.new_attach(random_id)?,
+            },
+            None => self.o.new_attach(random_id)?,
+        };
         let old = self.ses.reset_for_recovery(a, m, self.sent.len());
         // the sniffer's view of the old RNTI goes too
         if let Some(r) = old.and_then(|x| x.rnti) {
@@ -962,6 +1132,22 @@ impl Run {
     /// attempt when all preambles of the last one went unanswered; the
     /// attach's transmissions that are due; the next preamble.
     fn ul_start(&mut self, s: &Slot, now: u32) {
+        // TS 38.321 §5.1.4: a preamble whose RAR window ran out without our
+        // RAPID is a failed attempt, and a backoff is drawn
+        if let Some(c) = &self.ses.cell {
+            for m in self.sent.iter_mut().rev().take(4) {
+                if m.ta.is_none() && !m.failed && now > m.slot + c.ra_window + 2 {
+                    m.failed = true;
+                    let wait = self.ra.failed(now);
+                    ev!(now, "ra_fail", "preamble={} wait={wait}", m.preamble);
+                    say!(
+                        "ra_fail slot={now} preamble={} backoff_wait={wait} hold_until={}",
+                        m.preamble,
+                        self.ra.hold_until()
+                    );
+                }
+            }
+        }
         let o = &self.o;
         let started = self.acquired_at.is_some_and(|at| s.pos >= at + o.prach_start_ms * SRATE / 1000);
         let unanswered = self.ses.att.as_ref().is_some_and(|x| x.rnti.is_none());
@@ -991,7 +1177,11 @@ impl Run {
     fn prach(&mut self, s: &Slot, now: u32) {
         let (Some(c), Some(u)) = (&self.ses.cell, &self.tx.serve) else { return };
         let o = &self.o;
-        if self.prach_wave.is_none() {
+        if !self.prach_ta_done {
+            self.prach_ta_done = true;
+            if let Some(n) = c.cb_preambles {
+                self.ra.set_cb_preambles(n);
+            }
             // TS 38.211 §4.3.1 N_TA,offset; TS 38.213 §4.2: n-TimingAdvanceOffset when SIB1 gives it
             if o.ta_offset_arg.is_none() {
                 match c.n_ta_offset.map(|tc| (tc * SRATE).is_multiple_of(480_000 * 4096)) {
@@ -1006,21 +1196,33 @@ impl Run {
                 );
             }
         }
-        if let (None, Some(e)) = (&self.prach_wave, &self.prach_err) {
+        if let Some(e) = &self.prach_err {
             say!("prach error={e}");
+            return;
         }
-        if self.prach_wave.is_none() && self.prach_err.is_none() {
-            match prach_setup(c, o.prach_index, o.prach_rms) {
-                Ok(w) => self.prach_wave = Some(w),
+        // with --attach, one attempt at a time (TS 38.321 §5.1.4, §5.1.5):
+        // no preamble while the last one's RAR window is open; once it ran
+        // out, or the attempt failed later, the backoff alone holds the next
+        if o.attach_on && self.sent.last().is_some_and(|p| p.ta.is_none() && !p.failed) {
+            return;
+        }
+        // the next preamble is drawn once, its waveform made well before its occasion
+        if self.prach_wave.is_none() {
+            let p = self.ra.next_preamble();
+            match prach_setup(c, p, o.prach_rms) {
+                Ok(w) => self.prach_wave = Some((p, w)),
                 Err(e) => {
                     say!("prach error={e}");
                     self.prach_err = Some(e);
+                    return;
                 }
             }
         }
         let gap = o.prach_gap_ms; // μ = 0: one slot per ms
         let earliest = self.sent.last().map_or(now + PRACH_AHEAD, |p| (p.slot + gap).max(now + PRACH_AHEAD));
-        let (Some(w), Ok(r)) = (&self.prach_wave, &c.rach) else { return };
+        let earliest = earliest.max(self.ra.hold_until());
+        let (Some((preamble, _)), Ok(r)) = (&self.prach_wave, &c.rach) else { return };
+        let preamble = *preamble;
         // the first occasion at or after `earliest` (config x <= 16 frames)
         let next = (earliest..earliest + 170).find_map(|t| {
             let (sfn, n) = (((t / 10) % 1024) as u16, (t % 10) as u8);
@@ -1031,13 +1233,14 @@ impl Run {
             let ta_offset = self.tx.ta_offset;
             let pos = (s.pos + (t - now) as u64 * SAMPLES_PER_SLOT).saturating_sub(ta_offset);
             let ra_rnti = prach::ra_rnti(s_id, n, 0, 0);
-            let ok = u.stats.schedule(Burst { pos, samples: w.clone() });
+            let w = self.prach_wave.take().map(|x| x.1).unwrap_or_default();
+            let ok = u.stats.schedule(Burst { pos, samples: w });
+            ev!(t, "prach", "preamble={preamble}");
             say!(
-                "prach sched n={} sfn={sfn} slot={n} ra_rnti=0x{ra_rnti:04x} preamble={} pos={pos} ta_offset={ta_offset} ok={ok}",
+                "prach sched n={} sfn={sfn} slot={n} ra_rnti=0x{ra_rnti:04x} preamble={preamble} pos={pos} ta_offset={ta_offset} ok={ok}",
                 self.sent.len(),
-                o.prach_index
             );
-            self.sent.push(Sent { slot: t, ra_rnti, ta: None });
+            self.sent.push(Sent { slot: t, ra_rnti, preamble, ta: None, failed: false });
         }
     }
 
@@ -1149,7 +1352,8 @@ impl Run {
         // any RNTI on 8 of them
         let mut known: Vec<u16> = vec![SI_RNTI];
         known.extend(self.ues.keys());
-        known.extend(self.sent.iter().map(|x| x.ra_rnti));
+        // RA-RNTIs only of preambles whose RAR window is still open
+        known.extend(self.sent.iter().rev().take(4).filter(|x| x.ta.is_none() && !x.failed).map(|x| x.ra_rnti));
         known.extend(self.ses.att.as_ref().and_then(|x| x.rnti));
         let accept = |c: &[u8]| pdcch::crc_rnti(c).is_some_and(|r| known.contains(&r));
         let list_ok = self.search.counts.list_ok;
@@ -1511,6 +1715,7 @@ impl Run {
                 return;
             }
         };
+        let mut unusable = false;
         for x in &r.rars {
             self.n.rars += 1;
             let g = x.grant;
@@ -1534,20 +1739,26 @@ impl Run {
                 delay.map_or("none".into(), |k| k.to_string()),
                 now - prach_slot
             );
-            let prach_index = self.o.prach_index;
+            let mut ours = false;
             if let Some(m) = self.sent.iter_mut().find(|m| {
                 m.ta.is_none()
                     && m.ra_rnti == rnti
-                    && x.rapid == prach_index
+                    && x.rapid == m.preamble
                     && now > m.slot
                     && now - m.slot <= c.ra_window + 2
             }) {
                 m.ta = Some(x.ta);
+                ours = true;
                 if let (Some(a), Some(cm)) = (self.ses.att.as_mut(), &self.ses.common) {
                     if let Err(e) = a.on_rar(now, x, cm) {
+                        // §5.1.4: a RAR whose Msg3 cannot be sent ends the
+                        // attempt; the backoff is drawn below, after its BI
                         self.att_err.push(e);
+                        m.failed = true;
+                        unusable = true;
                     }
                 }
+                ev!(now, "rar", "rapid={} ta={} tc_rnti=0x{:04x}", x.rapid, x.ta, x.tc_rnti);
                 say!(
                     "prach_rar ra_rnti=0x{rnti:04x} rapid={} ta={} tc_rnti=0x{:04x} rar_after_prach={}",
                     x.rapid,
@@ -1555,6 +1766,15 @@ impl Run {
                     x.tc_rnti,
                     now - m.slot
                 );
+            }
+            // attaching: follow only our own TC-RNTI. Another UE's RAR in
+            // the same occasion (same RA-RNTI, another RAPID) is not ours to
+            // decode: after its RRC reconfiguration, ciphered on SRB1, its
+            // PDSCH settings are unknown here and its CRCs would fail.
+            // --follow-others keeps the sniffer's view of every UE.
+            if self.o.attach_on && !ours && !self.o.follow_others {
+                say!("rar_other ra_rnti=0x{rnti:04x} rapid={} tc_rnti=0x{:04x}", x.rapid, x.tc_rnti);
+                continue;
             }
             self.ues.entry(x.tc_rnti).or_insert(Ue {
                 rapid: x.rapid,
@@ -1567,6 +1787,17 @@ impl Run {
         }
         if let Some(b) = r.backoff {
             say!("rar ra_rnti=0x{rnti:04x} backoff={b}");
+        }
+        // TS 38.321 §5.1.4: a RAR for a preamble of ours still in its
+        // window sets PREAMBLE_BACKOFF from its BI, or to 0 ms without one
+        let ra_window = c.ra_window;
+        if self.sent.iter().any(|m| m.ra_rnti == rnti && !m.failed && now > m.slot && now - m.slot <= ra_window + 2) {
+            self.ra.on_rar(r.backoff);
+        }
+        if unusable {
+            let wait = self.ra.failed(now);
+            say!("ra_fail slot={now} cause=msg3-unbuildable backoff_wait={wait} hold_until={}", self.ra.hold_until());
+            ev!(now, "ra_fail", "cause=msg3-unbuildable wait={wait}");
         }
     }
 
@@ -1788,6 +2019,7 @@ fn rrc_ccch(
             return None;
         }
     };
+    ev!(now, "rrc_ccch", "msg={}", m.kind);
     let mut line = format!("rrc rnti=0x{rnti:04x} sfn={sfn} slot={n} msg={}", m.kind);
     let mut setup_info = None;
     if let Some((tid, cg)) = &m.setup {
@@ -1889,13 +2121,14 @@ fn rrc_ccch(
 }
 
 fn run() -> Result<ExitCode, String> {
-    let mut a = Args::parse(std::env::args().skip(1), &["help", "dump", "attach", "recover"])?;
+    let mut a = Args::parse(std::env::args().skip(1), &["help", "dump", "attach", "recover", "follow-others"])?;
     if a.flag("help") {
         say!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
     let dump = a.flag("dump");
     let attach_on = a.flag("attach");
+    let follow_others = a.flag("follow-others");
     let dir = a.opt("in")?.map(PathBuf::from);
     let dl = a.opt("dl")?;
     let ul_bind = a.opt("ul-bind")?;
@@ -1912,13 +2145,15 @@ fn run() -> Result<ExitCode, String> {
         None | Some("sib1") => None,
         Some(v) => Some(rue::cli::parse_num(v).ok_or("--ul-f0-hz: a number or sib1")?),
     };
+    let msin = a.opt("msin")?.unwrap_or_else(|| "0000000042".into());
+    // the UE's random choices come from its MSIN and --seed, not the wall
+    // clock: the same run gives the same choices, another USIM other ones
+    let seed: u64 = a.num("seed", 0)?;
+    let mut rng = rue::rand::Rng::for_ue(&msin, seed);
     let random_id: u64 = match a.opt("random-id")? {
         Some(v) => rue::cli::parse_num(&v).ok_or("--random-id: not a number")?,
-        None => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64 ^ (d.as_secs() << 20)),
+        None => rng.next_u64(),
     } & ((1 << 39) - 1);
-    let msin = a.opt("msin")?.unwrap_or_else(|| "0000000042".into());
     let dnn = a.opt("dnn")?;
     let sst: u8 = a.num("sst", 1)?;
     let ping_n: u16 = a.num("ping", 0)?;
@@ -1931,6 +2166,10 @@ fn run() -> Result<ExitCode, String> {
         .and_then(|v| v.try_into().ok())
         .ok_or("--ping-dst: A.B.C.D")?;
     let tun_name = a.opt("tun")?;
+    if let Some(p) = a.opt("events")? {
+        let f = std::fs::File::create(&p).map_err(|e| format!("--events {p}: {e}"))?;
+        EV.set(Some((f, String::new())));
+    }
     let tun_mtu: u16 = a.num("tun-mtu", 1400)?;
     let tun_routes = a.all("tun-route");
     if tun_name.is_none() && (!tun_routes.is_empty()) {
@@ -1986,9 +2225,13 @@ fn run() -> Result<ExitCode, String> {
         (None, None, None) => None,
         _ => return Err("--k goes with one of --opc, --op".into()),
     };
-    let prach_index: u8 = a.num("prach-index", 41)?;
+    let prach_pick = match a.opt("prach-index")? {
+        Some(v) => Pick::parse(&v).map_err(|e| format!("--prach-index: {e}"))?,
+        None if attach_on => Pick::Random,
+        None => Pick::Fixed(41),
+    };
     let prach_rms: f32 = a.num("prach-rms", 0.05)?;
-    let prach_gap_ms: u32 = a.num("prach-gap-ms", 600)?;
+    let prach_gap_ms: u32 = a.num("prach-gap-ms", if attach_on { 0 } else { 600 })?;
     let prach_start_ms: u64 = a.num("prach-start-ms", 0)?;
     let ta_offset_arg: Option<u64> = match a.opt("ta-offset-samples")?.as_deref() {
         None | Some("sib1") => None,
@@ -1996,6 +2239,7 @@ fn run() -> Result<ExitCode, String> {
     };
     let ta_max: u16 = a.num("ta-max", 3)?;
     let recover = a.flag("recover");
+    let recover_fresh = a.flag("recover-fresh");
     let q_out_db: f32 = a.num("rlm-qout-db", rue::rlm::Q_OUT_DB)?;
     let q_in_db: f32 = a.num("rlm-qin-db", rue::rlm::Q_IN_DB)?;
     let ra_retry_ms: u32 = a.num("ra-retry-ms", 1000)?;
@@ -2006,6 +2250,9 @@ fn run() -> Result<ExitCode, String> {
     if recover && !attach_on {
         return Err("--recover goes with --attach".into());
     }
+    if recover_fresh && !recover {
+        return Err("--recover-fresh goes with --recover".into());
+    }
     if q_out_db >= q_in_db {
         return Err("--rlm-qout-db must be below --rlm-qin-db".into());
     }
@@ -2015,7 +2262,9 @@ fn run() -> Result<ExitCode, String> {
     let o = Opts {
         dump,
         attach_on,
+        follow_others,
         recover,
+        recover_fresh,
         min_corr,
         prach_n,
         ul_f0,
@@ -2024,7 +2273,6 @@ fn run() -> Result<ExitCode, String> {
         dnn,
         sst,
         usim,
-        prach_index,
         prach_rms,
         prach_gap_ms,
         prach_start_ms,
@@ -2039,9 +2287,6 @@ fn run() -> Result<ExitCode, String> {
         true => o.new_attach(random_id).map(|(a, m)| (Some(a), m))?,
         false => (None, None),
     };
-    if prach_index >= 64 {
-        return Err("--prach-index: 0..63".into());
-    }
 
     signal::install();
     let ctx = zmq::Context::new();
@@ -2083,7 +2328,9 @@ fn run() -> Result<ExitCode, String> {
         last_sched: sched_ns(),
         wraps: 0,
         last_sfn: None,
+        prach_ta_done: false,
         prach_wave: None,
+        ra: Ra::new(rng, prach_pick),
         sent: Vec::new(),
         prach_err: None,
         prof: Prof::default(),
@@ -2102,7 +2349,12 @@ fn run() -> Result<ExitCode, String> {
         match got {
             Recv::Block => {}
             Recv::End => break,
-            Recv::Timeout => continue,
+            Recv::Timeout => {
+                // The request stays out (rf::ZmqRx), so no samples are
+                // lost; say so when it happens, not only in the end line.
+                say!("rx_timeout n={} pos={}", rx.timeouts, rx.cs.pos());
+                continue;
+            }
         }
         let t_search = Instant::now();
         rx.push();
