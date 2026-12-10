@@ -154,13 +154,14 @@ Open5GS.
 | Connection setup | RRCSetupComplete is received by the gNB |
 | Registration and data | Registers, establishes a PDU session, carries ping traffic |
 | TUN interface | ping and iperf3 run through the UE |
-| Weak signal | Throughput degrades gradually as downlink SNR falls and returns to full rate as it recovers |
-| Recovery | Rejoins automatically after the link is cut, keeping its PDU session and address |
+| Weak signal | Throughput degrades gradually as downlink SNR falls and returns to full rate as it recovers (channel emulator, not included) |
+| Recovery | Rejoins automatically after the link is cut, keeping its PDU session and address (channel emulator, not included) |
 | ROS 2 traffic | Stock ROS 2 talker, listener and image stream run uplink and downlink through the UE (`demo/ros2-check.sh`) |
 
 Reproducible from this repository: the unit and replay tests (`make check`),
 the offline error-rate tool (`rue-bler`), the single-UE attach and the ROS 2
-check in [`demo/`](demo/). The channel test setup is not part of this
+check in [`demo/`](demo/). The weak-signal and recovery results need a
+channel emulator between the UE and the gNB, which is not part of this
 repository.
 
 ## Limitations

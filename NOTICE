@@ -29,7 +29,9 @@ Third-party text, not covered by the above:
 
 Third-party software used, not included in this repository:
 
-- libzmq (ZeroMQ), Mozilla Public License 2.0. The binaries link the
+- libzmq (ZeroMQ), Mozilla Public License 2.0 (version 4.3.5 and later;
+  earlier versions are LGPL-3.0 with a static linking exception, which
+  also permits dynamic linking from this software). The binaries link the
   system's libzmq dynamically through its C API (src/zmq.rs); no libzmq
   source is in this repository. The Docker images install it from the
   Ubuntu archive (libzmq3-dev to build, libzmq5 to run), whose source
