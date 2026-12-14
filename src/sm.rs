@@ -20,7 +20,16 @@
 //!   gives the UE's address. The QFI is the one of the first QoS rule
 //!   (Figure 9.11.4.13.2: rule id, length (2), op code / DQR / number of
 //!   packet filters, the filters, precedence, segregation + QFI).
+//!   The rules and the QoS flow descriptions (TLV-E 0x79) are kept as they
+//!   came in, for `qos::Rules`.
 //! - PDU SESSION ESTABLISHMENT REJECT (§8.3.3): the 5GSM cause (§9.11.4.2).
+//! - PDU SESSION MODIFICATION COMMAND (§8.3.9, Table 8.3.9.1.1): all IEs
+//!   are optional; the QoS rules (TLV-E 0x7A) and the QoS flow descriptions
+//!   (TLV-E 0x79) are used. Its answer, with the command's PTI, is a
+//!   MODIFICATION COMPLETE (§8.3.10), a MODIFICATION COMMAND REJECT with a
+//!   cause (§8.3.11), or for a session that is not there a 5GSM STATUS
+//!   (§8.3.16) with cause 43 (§6.3.2.6), in an UL NAS TRANSPORT with the
+//!   PDU session ID.
 //! - The answer comes in a DL NAS TRANSPORT (§8.2.11) whose payload
 //!   container type is 1.
 
@@ -29,6 +38,12 @@ pub const UL_NAS_TRANSPORT: u8 = 0x67;
 pub const PDU_SESSION_ESTABLISHMENT_REQUEST: u8 = 0xc1;
 pub const PDU_SESSION_ESTABLISHMENT_ACCEPT: u8 = 0xc2;
 pub const PDU_SESSION_ESTABLISHMENT_REJECT: u8 = 0xc3;
+pub const PDU_SESSION_MODIFICATION_COMMAND: u8 = 0xcb;
+pub const PDU_SESSION_MODIFICATION_COMPLETE: u8 = 0xcc;
+pub const PDU_SESSION_MODIFICATION_COMMAND_REJECT: u8 = 0xcd;
+pub const STATUS_5GSM: u8 = 0xd6;
+/// 5GSM cause "invalid PDU session identity"
+pub const INVALID_PSI: u8 = 43;
 pub const N1_SM: u8 = 1;
 
 /// The PDU session the UE asks for.
@@ -47,11 +62,27 @@ pub struct Session {
     pub ipv4: Option<[u8; 4]>,
     pub qfi: Option<u8>,
     pub ssc: u8,
+    /// its QoS rules in force
+    pub rules: crate::qos::Rules,
+}
+
+/// The values of a QoS rules IE and a QoS flow descriptions IE, empty when
+/// absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QosIes {
+    pub rules: Vec<u8>,
+    pub flows: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
-    Accept(Session),
+    /// the session, its rules still to be applied
+    Accept(Session, QosIes),
+    Modify {
+        psi: u8,
+        pti: u8,
+        qos: QosIes,
+    },
     Reject(u8),
     Other(u8),
 }
@@ -76,6 +107,16 @@ pub fn ul_nas_transport(r: &Request) -> Vec<u8> {
     let d = dnn_bytes(&r.dnn);
     m.extend_from_slice(&[0x25, d.len() as u8]);
     m.extend_from_slice(&d);
+    m
+}
+
+/// §8.2.10: the plain 5GMM UL NAS TRANSPORT around a 5GSM message of an
+/// existing session: type `t`, then its cause when it has one.
+pub fn ul_answer(psi: u8, pti: u8, t: u8, cause: Option<u8>) -> Vec<u8> {
+    let sm = [EPD_5GSM, psi, pti, t].into_iter().chain(cause).collect::<Vec<u8>>();
+    let mut m = vec![0x7e, 0, UL_NAS_TRANSPORT, N1_SM, 0, sm.len() as u8];
+    m.extend(sm);
+    m.extend([0x12, psi]);
     m
 }
 
@@ -126,7 +167,21 @@ pub fn on_dl(sm: &[u8]) -> Result<Answer, String> {
             if kind != 1 {
                 return Err(format!("selected PDU session type {kind}, only IPv4 (1) is handled"));
             }
-            Ok(Answer::Accept(Session { psi, ipv4, qfi: first_qfi(rules), ssc }))
+            let flows = ies.into_iter().find(|(i, _)| *i == 0x79).map(|(_, v)| v).unwrap_or_default();
+            let s = Session { psi, ipv4, qfi: first_qfi(rules), ssc, ..Default::default() };
+            Ok(Answer::Accept(s, QosIes { rules: rules.to_vec(), flows }))
+        }
+        PDU_SESSION_MODIFICATION_COMMAND => {
+            let mut qos = QosIes::default();
+            let tlv_e = [0x7a, 0x75, 0x7f, 0x79, 0x7b];
+            for (i, v) in super::nas::optional_ies(&sm[4..], &[(0x59, 2), (0x56, 2)], &tlv_e)? {
+                match i {
+                    0x7a => qos.rules = v,
+                    0x79 => qos.flows = v,
+                    _ => {}
+                }
+            }
+            Ok(Answer::Modify { psi, pti: sm[2], qos })
         }
         PDU_SESSION_ESTABLISHMENT_REJECT => Ok(Answer::Reject(sm.get(4).copied().unwrap_or(0))),
         other => Ok(Answer::Other(other)),
@@ -162,8 +217,12 @@ mod tests {
         sm.extend_from_slice(&rule);
         sm.extend_from_slice(&[6, 6, 0, 1, 6, 0, 1]);
         sm.extend_from_slice(&[0x59, 0x32, 0x29, 5, 1, 10, 45, 1, 7, 0x25, 2, 1, b'x']);
-        let want = Session { psi: 1, ipv4: Some([10, 45, 1, 7]), qfi: Some(9), ssc: 1 };
-        assert_eq!(on_dl(&sm).unwrap(), Answer::Accept(want));
+        let flow = [9, 0x20, 0x41, 1, 1, 9];
+        sm.extend_from_slice(&[0x79, 0, 6]);
+        sm.extend_from_slice(&flow);
+        let want = Session { psi: 1, ipv4: Some([10, 45, 1, 7]), qfi: Some(9), ssc: 1, ..Default::default() };
+        let qos = QosIes { rules: sm[7..16].to_vec(), flows: flow.to_vec() };
+        assert_eq!(on_dl(&sm).unwrap(), Answer::Accept(want, qos));
         // around it, the DL NAS TRANSPORT
         let mut dl = vec![0x7e, 0, 0x68, 0x01, 0, sm.len() as u8];
         dl.extend_from_slice(&sm);
@@ -175,5 +234,20 @@ mod tests {
         let mut v6 = sm.clone();
         v6[4] = 0x12;
         assert!(on_dl(&v6).is_err());
+    }
+
+    #[test]
+    fn modification_command_and_its_answers() {
+        // a 5GSM cause, an always-on indication, rules, descriptions
+        let m = [0x2e, 1, 0, 0xcb, 0x59, 0x24, 0x81, 0x7a, 0, 2, 5, 6, 0x79, 0, 1, 7];
+        let qos = QosIes { rules: vec![5, 6], flows: vec![7] };
+        assert_eq!(on_dl(&m).unwrap(), Answer::Modify { psi: 1, pti: 0, qos });
+        let none = Answer::Modify { psi: 2, pti: 3, qos: QosIes::default() };
+        assert_eq!(on_dl(&[0x2e, 2, 3, 0xcb]).unwrap(), none);
+        assert!(on_dl(&m[..13]).is_err());
+        let a = ul_answer(1, 0, PDU_SESSION_MODIFICATION_COMPLETE, None);
+        assert_eq!(a, [0x7e, 0, 0x67, 1, 0, 4, 0x2e, 1, 0, 0xcc, 0x12, 1]);
+        let a = ul_answer(2, 3, PDU_SESSION_MODIFICATION_COMMAND_REJECT, Some(83));
+        assert_eq!(a, [0x7e, 0, 0x67, 1, 0, 5, 0x2e, 2, 3, 0xcd, 83, 0x12, 2]);
     }
 }

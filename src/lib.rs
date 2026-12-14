@@ -25,6 +25,7 @@ pub mod mac;
 pub mod nas;
 pub mod pdcp;
 pub mod phy;
+pub mod qos;
 pub mod ra;
 pub mod rand;
 pub mod replay;

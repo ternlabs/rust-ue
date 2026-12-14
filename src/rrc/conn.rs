@@ -15,11 +15,11 @@
 //! - RRCReconfiguration (§5.3.5.3): the dedicatedNAS-MessageList goes to
 //!   5GMM, then RRCReconfigurationComplete, then the NAS replies. The
 //!   masterCellGroup is kept for the MAC/PHY to apply; this module does not
-//!   apply its PHY parts. A DRB the radioBearerConfig adds, with its RLC
-//!   bearer from the masterCellGroup (`bearer::drb_setup`), is handed to
-//!   the caller in `new_drb` with its user plane keys ([`Conn::up_keys`]:
-//!   KUPenc / KUPint of TS 33.501 Annex A.8 for the algorithms of the AS
-//!   SecurityModeCommand, §5.3.4.3). SRB2, when the radioBearerConfig adds
+//!   apply its PHY parts. The DRBs in force after the message, with their
+//!   RLC bearers from the masterCellGroup (`bearer::drbs_after`), are
+//!   handed to the caller in `new_drbs`; a new one's user plane keys come
+//!   from [`Conn::up_keys`] (KUPenc / KUPint of TS 33.501 Annex A.8 for the
+//!   algorithms of the AS SecurityModeCommand, §5.3.4.3). SRB2, when the radioBearerConfig adds
 //!   it (`bearer::srb2_setup`, §5.3.5.6.3), gets a PDCP entity with SRB1's
 //!   KRRCint / KRRCenc and COUNT 0 (TS 33.501 §6.8; 38.323 §5.1.1), handed
 //!   to the caller in `new_srb2`; adding it before AS security is an error.
@@ -33,7 +33,7 @@
 //! - RRCRelease (§5.3.8): noted; the caller leaves RRC_CONNECTED.
 //! - Anything else is listed in `unhandled`.
 
-use super::bearer::{drb_setup, srb2_setup, DrbSetup, SrbSetup};
+use super::bearer::{drbs_after, srb2_setup, DrbSetup, Drbs, SrbSetup};
 use super::{dcch, ul};
 use crate::asn1::per::Val;
 use crate::nas::Mm;
@@ -56,8 +56,11 @@ pub struct Conn {
     pub reconfigurations: u32,
     /// the AS algorithms of the SecurityModeCommand: (NIA, NEA)
     pub as_alg: Option<(u8, u8)>,
-    /// a DRB the last RRCReconfiguration added, for the caller to take
-    pub new_drb: Option<DrbSetup>,
+    /// the DRBs in force
+    drbs: Drbs,
+    /// every DRB in force, when the last RRCReconfiguration changed any of
+    /// them, for the caller to take
+    pub new_drbs: Option<Vec<DrbSetup>>,
     /// SRB2 as the last RRCReconfiguration added it, with its PDCP entity,
     /// for the caller to take
     pub new_srb2: Option<(SrbSetup, Srb)>,
@@ -103,10 +106,16 @@ impl Conn {
                     self.log.push(format!("rrc master_cell_group bytes={}", cg.len()));
                     self.master_cell_group = Some(cg.clone());
                 }
-                if let (Some(rbc), Some(cg)) = (d.msg.get(&format!("{ies}.radioBearerConfig")), &self.master_cell_group)
-                {
-                    let cg = crate::asn1::per::decode(super::sib1::schema(), "CellGroupConfig", cg)?;
-                    if let Some(b) = srb2_setup(rbc, &cg)? {
+                let fresh = d.msg.get(&format!("{v1530}.masterCellGroup")).is_some();
+                let rbc = d.msg.get(&format!("{ies}.radioBearerConfig"));
+                let cg = match &self.master_cell_group {
+                    Some(cg) if fresh || rbc.is_some() => {
+                        Some(crate::asn1::per::decode(super::sib1::schema(), "CellGroupConfig", cg)?)
+                    }
+                    _ => None,
+                };
+                if let (Some(rbc), Some(cg)) = (rbc, &cg) {
+                    if let Some(b) = srb2_setup(rbc, cg)? {
                         if srb2.is_some() || self.new_srb2.is_some() {
                             self.log.push("rrc srb2_again".into());
                         } else if self.as_alg.is_none() {
@@ -122,15 +131,8 @@ impl Conn {
                             self.new_srb2 = Some((b, p));
                         }
                     }
-                    if let Some(b) = drb_setup(rbc, &cg)? {
-                        self.log.push(format!(
-                            "rrc drb_add drb={} lcid={} pdu_session={} pdcp_sn={}/{} integrity={} t_reordering={:?} rlc_sn={} lcg={} priority={}",
-                            b.drb_id, b.lcid, b.pdu_session, b.pdcp_ul_bits, b.pdcp_dl_bits, b.integrity,
-                            b.t_reordering, b.rlc.sn_bits, b.lcg, b.priority
-                        ));
-                        self.new_drb = Some(b);
-                    }
                 }
+                self.set_drbs(drbs_after(&self.drbs, rbc, cg.as_ref(), fresh)?);
                 for k in ["radioBearerConfig", "measConfig"] {
                     if d.msg.get(&format!("{ies}.{k}")).is_some() {
                         self.log.push(format!("rrc reconfiguration has {k}"));
@@ -170,6 +172,32 @@ impl Conn {
             other => self.unhandled.push(other.to_string()),
         }
         Ok(out)
+    }
+
+    /// Take the DRBs in force after a message, and log what changed.
+    fn set_drbs(&mut self, next: Drbs) {
+        if next == self.drbs {
+            return;
+        }
+        for id in self.drbs.keys().filter(|id| !next.contains_key(id)) {
+            self.log.push(format!("rrc drb_release drb={id}"));
+        }
+        for b in next.values() {
+            let old = self.drbs.get(&b.drb_id);
+            if old == Some(b) {
+                continue;
+            }
+            let pbr = b.pbr.map_or("inf".into(), |x| x.to_string());
+            let qfis = b.qfis.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+            self.log.push(format!(
+                "rrc drb_{} drb={} lcid={} pdu_session={} pdcp_sn={}/{} integrity={} t_reordering={:?} rlc_sn={} lcg={} priority={} pbr={pbr} bsd={} qfis={qfis} default={}",
+                if old.is_some() { "mod" } else { "add" },
+                b.drb_id, b.lcid, b.pdu_session, b.pdcp_ul_bits, b.pdcp_dl_bits, b.integrity,
+                b.t_reordering, b.rlc.sn_bits, b.lcg, b.priority, b.bsd, u8::from(b.default_drb)
+            ));
+        }
+        self.new_drbs = Some(next.values().cloned().collect());
+        self.drbs = next;
     }
 
     /// The DRB's keys from KgNB: KUPenc for the AS NEA (none for NEA0),
@@ -325,9 +353,16 @@ mod tests {
         srb1.rx = srb1.tx;
         let mut c = Conn { as_alg: Some((2, 2)), ..Default::default() };
         let _ = c.on_dcch(&sdu, &mut srb1, None, &mut mm);
-        let (s, mut p) = c.new_srb2.take().expect("SRB2 added");
+        let (s, p) = c.new_srb2.take().expect("SRB2 added");
         assert_eq!((s.srb_id, s.lcid), (2, 2));
         assert!(c.log.iter().any(|l| l.starts_with("rrc srb2_add lcid=2")));
+        let drbs = c.new_drbs.take().expect("the DRB added");
+        assert_eq!(drbs.iter().map(|b| (b.drb_id, b.lcid)).collect::<Vec<_>>(), [(1, 4)]);
+        // the same configuration again: nothing to hand over
+        let mut srb2 = p;
+        let _ = c.on_dcch(&sdu, &mut srb1, Some(&mut srb2), &mut mm);
+        assert!(c.new_drbs.is_none());
+        let mut p = srb2;
         // a DL PDU under KRRCint / KRRCenc, BEARER 1 (rb 2 − 1), COUNT 0
         let mut pdu = vec![0, 0, 0x5a, 0xa5];
         let mac = nia2(&kint, 0, 1, DOWNLINK, &pdu);

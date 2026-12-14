@@ -20,6 +20,12 @@ pub struct Dedicated {
     pub set0: Vec<Format1>,
     /// the SR resource, its periodicity and offset in slots
     pub sr: Option<(Format1, u32, u32)>,
+    /// sr-TransMax of that resource's SR configuration: the SRs sent
+    /// without an answer before the link counts as lost (38.321 §5.4.4)
+    pub sr_max: Option<u32>,
+    /// sr-ProhibitTimer of that SR configuration, in slots (ms at 15 kHz;
+    /// 0 when absent)
+    pub sr_prohibit: u32,
     /// PUCCH resource set 1 (3 or more UCI bits), in resourceList order;
     /// the RNTI in each is filled in when it is used
     pub set1: Vec<Format2>,
@@ -219,6 +225,21 @@ pub fn dedicated_from_cg(cg: &Val, n_id: u16) -> Result<Dedicated, String> {
             Some((f, period, off.int().unwrap_or(0) as u32))
         }
     };
+    // the SR configuration the resource belongs to (38.331
+    // SchedulingRequestResourceConfig, SchedulingRequestConfig)
+    let sr_id = pc.get("schedulingRequestResourceToAddModList.0").and_then(|s| int(s, "schedulingRequestID"));
+    let sr_cfg = match cg.get("mac-CellGroupConfig.schedulingRequestConfig.schedulingRequestToAddModList") {
+        Some(Val::List(l)) => l.iter().find(|c| sr_id.is_some() && int(c, "schedulingRequestId") == sr_id),
+        _ => None,
+    };
+    let sr_enum = |f: &str, unit: &str| match sr_cfg.and_then(|c| c.get(f)) {
+        None => Ok(None),
+        Some(Val::Enum(e)) => {
+            e.strip_prefix(unit).and_then(|n| n.parse::<u32>().ok()).map(Some).ok_or(format!("{f} {e}"))
+        }
+        Some(_) => Err(f.to_string()),
+    };
+    let (sr_max, sr_prohibit) = (sr_enum("sr-TransMax", "n")?, sr_enum("sr-ProhibitTimer", "ms")?.unwrap_or(0));
     let dm = format!("{bwp}.pusch-Config.setup.dmrs-UplinkForPUSCH-MappingTypeA.setup");
     if cg.get(&format!("{dm}.dmrs-Type")).is_some() || cg.get(&format!("{dm}.maxLength")).is_some() {
         return Err("PUSCH DM-RS type 2 or double symbol not handled".into());
@@ -244,7 +265,7 @@ pub fn dedicated_from_cg(cg: &Val, n_id: u16) -> Result<Dedicated, String> {
             Some(pusch::UciOnPusch::new(b("betaOffsetACK-Index1"), b("betaOffsetCSI-Part1-Index1"), &scaling)?)
         }
     };
-    Ok(Dedicated { set0, sr, set1, csi, csi_nzp, csi_one_shot, ack_csi, add_pos, uci_pusch })
+    Ok(Dedicated { set0, sr, sr_max, sr_prohibit, set1, csi, csi_nzp, csi_one_shot, ack_csi, add_pos, uci_pusch })
 }
 
 /// The search spaces a CellGroupConfig adds on the initial DL BWP of the
@@ -528,6 +549,7 @@ mod tests {
         assert_eq!(d.csi_nzp, Some(0));
         assert!(d.ack_csi);
         assert_eq!(d.sr.as_ref().map(|s| (s.0.prb[0], s.1, s.2)), Some((4, 20, 0)));
+        assert_eq!((d.sr_max, d.sr_prohibit), (Some(64), 0));
     }
 
     #[test]

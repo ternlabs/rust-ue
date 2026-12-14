@@ -9,7 +9,9 @@
 //! The failure causes are those of TS 38.331: RRCRelease (§5.3.8), RLC
 //! max retransmissions (§5.3.10.3), contention resolution lost or not
 //! received before ra-ContentionResolutionTimer ran out (TS 38.321 §5.1.5),
-//! T300 (§5.3.3.7) and T310 (§5.3.10.3).
+//! T300 (§5.3.3.7) and T310 (§5.3.10.3); and sr-TransMax scheduling
+//! requests unanswered, where TS 38.321 §5.4.4 asks for a random access in
+//! RRC_CONNECTED and this UE goes to idle and attaches again.
 
 use crate::attach::{Attach, Common};
 use crate::mac::harq::DlProc;
@@ -29,6 +31,7 @@ const CONRES_TIMER_DEFAULT: u32 = 64;
 pub enum Cause {
     RrcRelease,
     RlcMaxNumRetx,
+    SrTransMax,
     ContentionLost,
     T300Expiry,
     T310Expiry,
@@ -40,6 +43,7 @@ impl Cause {
         match self {
             Cause::RrcRelease => "rrcRelease",
             Cause::RlcMaxNumRetx => "rlc-MaxNumRetx",
+            Cause::SrTransMax => "sr-TransMax",
             Cause::ContentionLost => "contention-lost",
             Cause::T300Expiry => "t300-Expiry",
             Cause::T310Expiry => "t310-Expiry",
@@ -77,11 +81,10 @@ impl Session {
         let conres_timer = self.cell.as_ref().map_or(CONRES_TIMER_DEFAULT, |c| c.ra_conres_timer);
         if self.conn.released {
             Some(Cause::RrcRelease)
-        } else if x.rlc.failed
-            || x.srb2.as_ref().is_some_and(|b| b.rlc.failed)
-            || x.drb.as_ref().is_some_and(|b| b.rlc.failed)
-        {
+        } else if x.rlc.failed || x.srb2.as_ref().is_some_and(|b| b.rlc.failed) || x.drbs.iter().any(|b| b.rlc.failed) {
             Some(Cause::RlcMaxNumRetx)
+        } else if x.sr_failed {
+            Some(Cause::SrTransMax)
         } else if x.lost {
             Some(Cause::ContentionLost)
         } else if x.conres.is_none() && x.msg3_last.is_some_and(|m| now > m + conres_timer) {
@@ -142,6 +145,8 @@ mod tests {
         assert_eq!(s.failed(1100), Some(Cause::T300Expiry));
         s.att.as_mut().unwrap().lost = true;
         assert_eq!(s.failed(0), Some(Cause::ContentionLost));
+        s.att.as_mut().unwrap().sr_failed = true;
+        assert_eq!(s.failed(0), Some(Cause::SrTransMax));
         s.att.as_mut().unwrap().rlc.failed = true;
         assert_eq!(s.failed(0), Some(Cause::RlcMaxNumRetx));
         s.conn.released = true;

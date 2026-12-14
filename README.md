@@ -14,7 +14,7 @@ baseband I/Q samples with a gNB in software; no radio hardware is involved.
 - Docker Compose demo: a full 5G network on one host
 - ROS 2 demo: stock ROS 2 nodes communicate through the UE, with a check script
 
-> **Status:** v0.2.0. Verified over emulated radio with one gNB, one core
+> **Status:** v0.3.0. Verified over emulated radio with one gNB, one core
 > and one cell configuration. See
 > [Limitations](#limitations).
 
@@ -39,9 +39,9 @@ baseband I/Q samples with a gNB in software; no radio hardware is involved.
 | System information | SIB1 over PDCCH/PDSCH, decoded by an ASN.1 unaligned-PER decoder driven by the TS 38.331 module |
 | Random access | Random contention-based preamble selection, RAR with backoff, Msg3, contention resolution with its timer |
 | RRC | RRCSetup, RRCSetupComplete, RRCReconfiguration, AS security mode, SRB2 |
-| NAS | Registration, 5G-AKA with MILENAGE, NAS security mode, PDU session establishment, mobility registration update with the kept 5G-GUTI |
+| NAS | Registration, 5G-AKA with MILENAGE, NAS security mode, PDU session establishment, mobility registration update with the kept 5G-GUTI, network-requested PDU session modification, QoS rules that choose the bearer of each uplink packet |
 | Security | NEA2 ciphering and NIA2 integrity (AES-based, implemented in-tree) |
-| User plane | DRB with PDCP, RLC AM (reordering, status reports), MAC with BSR and scheduling requests |
+| User plane | Several DRBs with different QoS: PDCP, RLC AM (reordering, status reports), MAC with logical channel prioritization, BSR and scheduling requests |
 | Link adaptation | CQI from CSI-RS, downlink HARQ with soft combining, UCI on PUSCH, timing advance |
 | Robustness | Radio link monitoring; after link loss the UE rejoins with its 5G-GUTI and security context, keeping its PDU session (`--recover`), or attaches afresh (`--recover-fresh`) |
 | Host integration | TUN interface, so standard tools (ping, iperf3) carry traffic through the UE |
@@ -155,7 +155,9 @@ Open5GS.
 | Registration and data | Registers, establishes a PDU session, carries ping traffic |
 | TUN interface | ping and iperf3 run through the UE |
 | Weak signal | Throughput degrades gradually as downlink SNR falls and returns to full rate as it recovers (channel emulator, not included) |
-| Recovery | Rejoins automatically after the link is cut, keeping its PDU session and address (channel emulator, not included) |
+| Recovery | Rejoins automatically after the link is cut, keeping its PDU session, its address and both data bearers (channel emulator, not included) |
+| Recovery in weak signal | Rejoins at a downlink SNR of about -3 dB; one UE, light traffic, no fading (channel emulator, not included) |
+| Two data bearers | A small flow on its own DRB keeps its low delay while other traffic fills the link (channel emulator, not included) |
 | ROS 2 traffic | Stock ROS 2 talker, listener and image stream run uplink and downlink through the UE (`demo/ros2-check.sh`) |
 
 Reproducible from this repository: the unit and replay tests (`make check`),
@@ -171,11 +173,23 @@ repository.
   one cell configuration ([`demo/gnb.yml`](demo/gnb.yml): band n3, 10 MHz,
   15 kHz SCS). Other gNBs, cores and cell settings are untested.
 - **No mobility.** Single cell; no handover or cell reselection.
-- **Partial features.** Short BSR only. DRB integrity protection and Long BSR
-  are covered by unit tests only.
+- **Partial features.** DRB integrity protection and Long BSR are covered by
+  unit tests only. Several DRBs are tested with two: a default one and one
+  added by a PDU session modification. A small flow on its own DRB keeps its
+  low delay on a full uplink with equal priorities; different uplink
+  priorities are not tested live. All DRBs use RLC AM; RLC UM and SDAP
+  headers are not supported, and a DRB's PDCP or RLC settings cannot change
+  once it is set up. Packet filters on ports do not match the later fragments
+  of a fragmented packet.
+- **Weak signal.** At a downlink SNR of about -5 dB and below, a UE that has
+  lost its link mostly cannot decode the random access response, and stays
+  off the cell until the signal improves.
 - **Random access.** No preambleTransMax limit, no power ramping, one SSB.
   After a lost contention resolution the UE starts a new RRC connection
   attempt, so T300 restarts rather than running across the retries.
+- **Scheduling requests.** After sr-TransMax unanswered requests the UE goes
+  to idle and attaches again (with `--recover`), instead of the random access
+  on the same connection that TS 38.321 §5.4.4 describes.
 - **CPU.** The default build requires AVX2 and FMA (see [Building](#building)).
 
 ## Capture format

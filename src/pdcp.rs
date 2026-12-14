@@ -305,6 +305,12 @@ impl Drb {
         Ok(out)
     }
 
+    /// §5.1.3: the bearer is released; the SDUs still waiting for a gap go
+    /// up, in order.
+    pub fn release(self) -> Vec<Vec<u8>> {
+        self.buf.into_values().collect()
+    }
+
     /// §5.2.2.2: t-Reordering at slot `now`; the SDUs it lets go up.
     pub fn tick(&mut self, now: u64) -> Vec<Vec<u8>> {
         let mut out = vec![];

@@ -15,7 +15,7 @@
 // With --attach: go on from our RAR to the RRCSetupComplete (rue::attach).
 // Prints key=value lines; exit 0 when the gate holds.
 
-use rue::attach::{self, Attach, Common, Pdsch};
+use rue::attach::{self, Attach, Common, NoUl, Pdsch};
 use rue::cli::Args;
 use rue::front::{self, Recv};
 use rue::iq::SAMPLES_PER_SLOT;
@@ -405,6 +405,19 @@ struct Sent {
     failed: bool,
 }
 
+impl Sent {
+    /// Still waiting for its RAR at slot `now`, on `ra_rnti` (TS 38.321
+    /// §5.1.4: the PDCCH on the RA-RNTI is monitored while
+    /// ra-ResponseWindow runs; 2 slots of slack, as for its expiry).
+    fn awaits(&self, now: u32, ra_rnti: u16, ra_window: u32) -> bool {
+        self.ra_rnti == ra_rnti
+            && self.ta.is_none()
+            && !self.failed
+            && now > self.slot
+            && now - self.slot <= ra_window + 2
+    }
+}
+
 /// The format 0 waveform of preamble `index` for the cell, at 11.52 Msps.
 fn prach_setup(c: &Cell, index: u8, rms: f32) -> Result<Vec<C32>, String> {
     let r = c.rach.as_ref().map_err(|e| e.clone())?;
@@ -571,7 +584,7 @@ const PING_ID: u16 = 0x7275;
 impl Pinger {
     fn step(&mut self, x: &mut Attach, m: &Mm, now: u32) {
         if self.src.is_none() {
-            if let (Some(ip), true) = (m.session.as_ref().and_then(|s| s.ipv4), x.drb.is_some()) {
+            if let (Some(ip), true) = (m.session.as_ref().and_then(|s| s.ipv4), !x.drbs.is_empty()) {
                 self.src = Some(ip);
                 self.next = now + 200;
                 say!("ping start slot={now} src={} dst={}", dotted(ip), dotted(self.dst));
@@ -623,8 +636,8 @@ impl Pinger {
     }
 }
 
-/// The TUN side of the PDU session: packets from the kernel go up the DRB,
-/// packets the DRB delivers go to the kernel.
+/// The TUN side of the PDU session: packets from the kernel go up the DRB of
+/// their QoS flow, packets the DRBs deliver go to the kernel.
 struct TunLink {
     tun: rue::tun::Tun,
     mtu: u16,
@@ -641,15 +654,22 @@ struct TunLink {
     dl_bytes: u64,
     /// UL packets not sent: not IPv4 from our address, or longer than the MTU
     ul_skipped: u64,
-    /// slots the DRB's RLC buffer was full, so the kernel's queue held the rest
+    /// slots every DRB's RLC buffer was full, so the kernel's queue held the rest
     ul_held: u64,
+    /// UL packets dropped: their DRB's buffer was full and another's was not
+    ul_full: u64,
+    /// UL packets dropped: no QoS rule matches them
+    ul_no_rule: u64,
+    /// UL packets dropped: no DRB for their QoS flow
+    ul_no_drb: u64,
     /// DL packets the kernel did not take
     dl_err: u64,
     /// read errors other than "nothing now"
     rd_err: u64,
 }
 
-/// Reading stops for the slot once the DRB's RLC holds this many bytes.
+/// A DRB takes no more packets once its RLC holds this many bytes; reading
+/// stops for the slot once all DRBs do.
 const TUN_UL_BUFFER: usize = 256 * 1024;
 /// At most this many packets are read from the TUN per slot.
 const TUN_UL_PER_SLOT: usize = 64;
@@ -657,7 +677,7 @@ const TUN_UL_PER_SLOT: usize = 64;
 impl TunLink {
     fn step(&mut self, x: &mut Attach, m: &Mm, now: u32) {
         if self.src.is_none() {
-            let (Some(ip), true) = (m.session.as_ref().and_then(|s| s.ipv4), x.drb.is_some()) else {
+            let (Some(ip), true) = (m.session.as_ref().and_then(|s| s.ipv4), !x.drbs.is_empty()) else {
                 return;
             };
             self.src = Some(ip);
@@ -687,7 +707,7 @@ impl TunLink {
         }
         let mut buf = [0u8; 65536];
         for _ in 0..TUN_UL_PER_SLOT {
-            if x.drb.as_ref().is_none_or(|b| b.rlc.buffered() >= TUN_UL_BUFFER) {
+            if x.drbs.iter().all(|b| b.rlc.buffered() >= TUN_UL_BUFFER) {
                 self.ul_held += 1;
                 break;
             }
@@ -706,7 +726,21 @@ impl TunLink {
                 self.ul_skipped += 1;
                 continue;
             }
-            x.send_ip(p);
+            match x.ul_bearer(p) {
+                Ok(i) if x.drbs[i].rlc.buffered() >= TUN_UL_BUFFER => {
+                    self.ul_full += 1;
+                    continue;
+                }
+                Ok(i) => x.send_on(i, p),
+                Err(NoUl::Rule) => {
+                    self.ul_no_rule += 1;
+                    continue;
+                }
+                Err(NoUl::Bearer) => {
+                    self.ul_no_drb += 1;
+                    continue;
+                }
+            }
             self.ul_pkts += 1;
             self.ul_bytes += n as u64;
         }
@@ -721,7 +755,7 @@ impl TunLink {
 
     fn end(&self) -> String {
         format!(
-            "tun end dev={} up={} ip_ok={} ul_pkts={} ul_bytes={} dl_pkts={} dl_bytes={} ul_skipped={} ul_held={} dl_err={} rd_err={}",
+            "tun end dev={} up={} ip_ok={} ul_pkts={} ul_bytes={} dl_pkts={} dl_bytes={} ul_skipped={} ul_held={} dl_err={} rd_err={} ul_full={} ul_no_rule={} ul_no_drb={}",
             self.tun.name,
             self.src.is_some(),
             self.cfg_ok.map_or("none".into(), |b| b.to_string()),
@@ -732,7 +766,10 @@ impl TunLink {
             self.ul_skipped,
             self.ul_held,
             self.dl_err,
-            self.rd_err
+            self.rd_err,
+            self.ul_full,
+            self.ul_no_rule,
+            self.ul_no_drb
         )
     }
 }
@@ -768,11 +805,13 @@ fn dcch_step(x: &mut Attach, c: &mut Conn, m: &mut Mm, now: u32, err: &mut Vec<S
             }
             Err(e) => err.push(format!("dl_dcch slot={now} {e} bytes={}", hex(&sdu))),
         }
-        if let Some(b) = c.new_drb.take() {
-            match c.up_keys(m.kgnb(), b.integrity) {
-                Ok(k) => x.add_drb(b, k),
-                Err(e) => err.push(format!("drb slot={now} {e}")),
+        if let Some(want) = c.new_drbs.take() {
+            if let Err(e) = x.set_drbs(want, |integrity| c.up_keys(m.kgnb(), integrity)) {
+                err.push(format!("drb slot={now} {e}"));
             }
+        }
+        if let Some(s) = m.session.as_ref().filter(|s| s.rules != x.rules) {
+            x.rules = s.rules.clone();
         }
         for l in c.log[rb..].iter().chain(&m.log[mb..]) {
             say!("{l} slot={now}");
@@ -1070,7 +1109,8 @@ impl Run {
         for e in self.att_err.drain(..) {
             say!("attach error={}", e.replace(' ', "_"));
         }
-        let (drb_rx, drb_deliv) = x.drb.as_ref().map_or((0, 0), |b| (b.rlc.counters.rx_pdus, b.pdcp.rx_deliv()));
+        let (drb_rx, drb_deliv) =
+            x.drbs.iter().fold((0, 0), |(r, d), b| (r + b.rlc.counters.rx_pdus, d + b.pdcp.rx_deliv()));
         say!(
             "recover n={} slot={now} cause={cause} old_rnti={} complete={} snr_db={} t310_starts={} drb_rlc_rx={drb_rx} drb_pdcp_deliv={drb_deliv} nas={:?}",
             ses.recoveries + 1,
@@ -1640,12 +1680,17 @@ impl Run {
     }
 
     /// A DCI on an RNTI not known yet: a RAR, when the reserved bits, the
-    /// RA-RNTI range and the DM-RS agree and the PDSCH decodes.
+    /// RA-RNTI range and the DM-RS agree and the PDSCH decodes. On the
+    /// RA-RNTI of a preamble of ours still in its window the DM-RS is not
+    /// asked: the CRC then matched all its 24 bits against an RNTI we
+    /// expect, and `min_corr` is the correlation of a 0 dB signal, where
+    /// a DCI at this level still decodes some dB below.
     fn on_ra(&mut self, s: &Slot, a: &Acq, now: u32, h: &Hit) {
         let (c0, rnti, at, corr) = (&a.c0, h.rnti, &h.at, h.corr);
         let Some(c) = &self.ses.cell else { return };
         let Some(d) = Dci10Ra::parse(&h.p, c0.n_rb) else { return };
-        if rnti == 0 || rnti > RA_RNTI_MAX || corr < self.o.min_corr {
+        let expected = self.sent.iter().any(|m| m.awaits(now, rnti, c.ra_window));
+        if rnti == 0 || rnti > RA_RNTI_MAX || (corr < self.o.min_corr && !expected) {
             self.n.n_unknown += 1;
             return;
         }
@@ -1901,7 +1946,7 @@ impl Run {
                 x.pdcp.integrity_failures,
                 self.ses.conn.seen.join(",")
             );
-            if let Some(b) = &x.drb {
+            for b in &x.drbs {
                 let r = &b.rlc.counters;
                 say!(
                     "drb lcid={} rlc_tx={} rlc_retx={} rlc_rx={} rlc_dropped={} status_tx={} status_rx={} failed={} pdcp_tx={} pdcp_rx_deliv={} pdcp_discarded={} reorder_expiries={} pdcp_control={}",
@@ -2199,6 +2244,9 @@ fn run() -> Result<ExitCode, String> {
                 dl_bytes: 0,
                 ul_skipped: 0,
                 ul_held: 0,
+                ul_full: 0,
+                ul_no_rule: 0,
+                ul_no_drb: 0,
                 dl_err: 0,
                 rd_err: 0,
             })
@@ -2411,6 +2459,18 @@ fn run() -> Result<ExitCode, String> {
 
 #[cfg(test)]
 mod tests {
+    /// Only an unanswered preamble, on its RA-RNTI, inside its window.
+    #[test]
+    fn awaits_rar() {
+        let m = super::Sent { slot: 100, ra_rnti: 0x39, preamble: 5, ta: None, failed: false };
+        assert!(m.awaits(101, 0x39, 10) && m.awaits(112, 0x39, 10));
+        assert!(!m.awaits(100, 0x39, 10) && !m.awaits(99, 0x39, 10) && !m.awaits(113, 0x39, 10));
+        assert!(!m.awaits(103, 0x3a, 10));
+        assert!(!super::Sent { ta: Some(1), ..m }.awaits(103, 0x39, 10));
+        let m = super::Sent { slot: 100, ra_rnti: 0x39, preamble: 5, ta: None, failed: true };
+        assert!(!m.awaits(103, 0x39, 10));
+    }
+
     #[test]
     #[ignore]
     fn bench_hex() {

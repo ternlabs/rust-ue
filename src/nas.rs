@@ -47,7 +47,9 @@
 //! - With a `pdu_request`, the REGISTRATION COMPLETE is followed by an UL
 //!   NAS TRANSPORT with the PDU SESSION ESTABLISHMENT REQUEST (`sm`,
 //!   §6.4.1.2); a DL NAS TRANSPORT (§8.2.11) with N1 SM information goes to
-//!   `sm` and an accepted session is kept in `session`.
+//!   `sm` and an accepted session is kept in `session`, with its QoS rules
+//!   (`qos`); a PDU SESSION MODIFICATION COMMAND changes those and is
+//!   answered.
 //! - REGISTRATION ACCEPT's 5G-GUTI (TLV-E 0x77, Figure 9.11.3.4.1) is
 //!   kept. After a lost connection (§5.5.1.3.2 f) `Mm::recover` builds a
 //!   REGISTRATION REQUEST for mobility registration updating with it and
@@ -543,7 +545,7 @@ impl Mm {
                     return Ok(vec![]);
                 };
                 match sm::on_dl(p)? {
-                    sm::Answer::Accept(s) => {
+                    sm::Answer::Accept(mut s, qos) => {
                         self.log.push(format!(
                             "nas pdu_session_accept psi={} ipv4={} qfi={} ssc={}",
                             s.psi,
@@ -551,7 +553,32 @@ impl Mm {
                             s.qfi.map_or("none".into(), |q| q.to_string()),
                             s.ssc
                         ));
+                        // a session whose rules cannot be used still works:
+                        // all its packets take the default bearer
+                        if let Err((cause, why)) = s.rules.apply(&qos.rules, &qos.flows) {
+                            self.log.push(format!("nas qos_rules_unused cause={cause} why={}", why.replace(' ', "_")));
+                        }
+                        self.log.extend(s.rules.lines());
                         self.session = Some(s);
+                    }
+                    sm::Answer::Modify { psi, pti, qos } => {
+                        let s = self.session.as_mut().filter(|s| s.psi == psi);
+                        let (t, cause, why) = match s.map(|s| s.rules.apply(&qos.rules, &qos.flows)) {
+                            Some(Ok(())) => (sm::PDU_SESSION_MODIFICATION_COMPLETE, None, String::new()),
+                            Some(Err((c, why))) => (sm::PDU_SESSION_MODIFICATION_COMMAND_REJECT, Some(c), why),
+                            None => (sm::STATUS_5GSM, Some(sm::INVALID_PSI), "no such session".into()),
+                        };
+                        match cause {
+                            None => {
+                                self.log.push(format!("nas pdu_session_modified psi={psi}"));
+                                self.log.extend(self.session.iter().flat_map(|s| s.rules.lines()));
+                            }
+                            Some(c) => self.log.push(format!(
+                                "nas pdu_session_modification_refused psi={psi} cause={c} why={}",
+                                why.replace(' ', "_")
+                            )),
+                        }
+                        return Ok(vec![self.send(sm::ul_answer(psi, pti, t, cause))]);
                     }
                     sm::Answer::Reject(c) => self.log.push(format!("nas pdu_session_reject cause={c}")),
                     sm::Answer::Other(t) => self.log.push(format!("nas 5gsm type=0x{t:02x} not handled")),
@@ -854,11 +881,31 @@ mod tests {
             net.cipher(1, UPLINK, &mut t);
             assert_eq!(t, sm::ul_nas_transport(ue2.pdu_request.as_ref().unwrap()));
             // the accept in a DL NAS TRANSPORT: rule QFI 1, PDU address 10.45.1.9
-            let sa = [0x2e, 1, 1, 0xc2, 0x11, 0, 9, 1, 0, 6, 0x31, 1, 1, 1, 0xff, 1, 1, 0, 0x29, 5, 1, 10, 45, 1, 9];
+            let sa = [0x2e, 1, 1, 0xc2, 0x11, 0, 9, 1, 0, 6, 0x31, 0x31, 1, 1, 0xff, 1, 1, 0, 0x29, 5, 1, 10, 45, 1, 9];
             let mut dl = vec![0x7e, 0, 0x68, 0x01, 0, sa.len() as u8];
             dl.extend_from_slice(&sa);
             assert!(ue2.on_dl(&d2.protect_dir(SHT_INT_ENC, &dl, DOWNLINK)).unwrap().is_empty());
             assert_eq!(ue2.session.as_ref().map(|s| (s.ipv4, s.qfi)), Some((Some([10, 45, 1, 9]), Some(1))));
+            assert_eq!(ue2.session.as_ref().unwrap().rules.classify(&crate::qos::tests::packet(17, 1, 2)), Some(1));
+            // a command adds a rule: COMPLETE; the same one with a reserved
+            // operation: REJECT, the rules stay; another session: STATUS
+            let good = crate::qos::tests::udp_rule();
+            let mut reserved = good.clone();
+            reserved[3] |= 0xe0;
+            for (n, (psi, rules, want)) in
+                [(1, &good, &[0xcc][..]), (1, &reserved, &[0xcd, 84]), (2, &good, &[0xd6, 43])].into_iter().enumerate()
+            {
+                let mut dl = vec![0x7e, 0, 0x68, 0x01, 0, 7 + rules.len() as u8, 0x2e, psi, 0, 0xcb];
+                dl.extend([0x7a, 0, rules.len() as u8]);
+                dl.extend(rules);
+                let out = ue2.on_dl(&d2.protect_dir(SHT_INT_ENC, &dl, DOWNLINK)).unwrap();
+                assert_eq!(out.len(), 1);
+                let mut t = out[0][7..].to_vec();
+                net.cipher(2 + n as u32, UPLINK, &mut t);
+                assert_eq!(t, sm::ul_answer(psi, 0, want[0], want.get(1).copied()));
+                let rules = &ue2.session.as_ref().unwrap().rules;
+                assert_eq!(rules.classify(&crate::qos::tests::packet(17, 4000, 7000)), Some(2));
+            }
             // a flipped MAC bit is refused
             let mut bad = down.protect_dir(SHT_INT_ENC, &[0x7e, 0, 0x68], DOWNLINK);
             bad[3] ^= 0x10;
@@ -919,7 +966,8 @@ mod tests {
         assert_eq!(out.len(), 2, "REGISTRATION COMPLETE, then the PDU session request");
         assert_eq!(ue.guti, Some(Guti(GUTI)));
         assert_eq!(ue.guti.unwrap().s_tmsi(), 0x0141_dead_beef);
-        ue.session = Some(sm::Session { psi: 1, ipv4: Some([10, 45, 1, 9]), qfi: Some(1), ssc: 1 });
+        ue.session =
+            Some(sm::Session { psi: 1, ipv4: Some([10, 45, 1, 9]), qfi: Some(1), ssc: 1, ..Default::default() });
 
         // the link is lost: the next connection's initial NAS message
         let pdu = ue.recover().unwrap();

@@ -30,27 +30,40 @@
 //!   the process is unused or its NDI toggled, else a retransmission of
 //!   the stored TB; §5.4.3.1 builds the MAC PDU (`mac::ul`): as many
 //!   SRB1 RLC PDUs on LCID 1 as fit (STATUS first, then retransmissions,
-//!   then new data, `rlc::Am::pull`), and a Short BSR for what is left
-//!   (§5.4.5). The BSR's 2 octets are kept out of the data room whenever
+//!   then new data, `rlc::Am::pull`), and a BSR for what is left
+//!   (§5.4.5). The BSR's octets are kept out of the data room whenever
 //!   something is buffered, since §5.4.3.1.3 ranks a BSR above data; a
 //!   BSR goes in every such TB, not only when §5.4.5 triggers one.
 //! - SRB1: RLC AM (`rlc`) under PDCP (`pdcp`); downlink LCID 1 SDUs go
 //!   up through both into `dcch_in`, which the caller drains and
 //!   decodes as DL-DCCH. The SR rule of §5.4.4 is approximated: an SR
-//!   while an SRB or the DRB has data and no grant came in the last 40 slots.
+//!   while an SRB or a DRB has data and no grant came in the last 40 slots.
+//!   SR_COUNTER and sr-ProhibitTimer are §5.4.4's: after sr-TransMax SRs
+//!   with no grant of a new TB the next occasion sets `sr_failed`. The random
+//!   access §5.4.4 then asks for is not done on this connection; the
+//!   session starts over from idle instead (`session::Cause::SrTransMax`).
 //! - SRB2 (`add_srb2`, from the RRCReconfiguration, TS 38.331 §5.3.5.6.3):
 //!   its RLC AM and PDCP entities on its LCID; downlink SDUs go into
 //!   `dcch_in` as SRB1's do.
-//! - The DRB (`add_drb`, from the RRCReconfiguration): its RLC AM and
-//!   PDCP entities on its LCID; downlink SDUs go up into `ip_in`, IP
-//!   packets come down through `send_ip`. Logical channel prioritization
-//!   (TS 38.321 §5.4.3.1) is approximated by strict priority: SRB1, then
-//!   SRB2, then the DRB in what is left (the SRBs' priorities 1 and 3 of
-//!   TS 38.331 §9.2.1 rank above any DRB the test cell gives; its DRB's
-//!   prioritisedBitRate is not modelled). The BSR (§5.4.5) is a Short BSR
-//!   for the LCG of the highest priority channel with data left; when
-//!   channels of two LCGs have data the rule asks for a Long BSR, which is
-//!   not built (the sum goes in the Short BSR of the highest's LCG).
+//! - The DRBs (`set_drbs`, from the RRCReconfiguration), any number: each
+//!   its RLC AM and PDCP entities on its LCID; downlink SDUs go up into
+//!   `ip_in`. An IP packet from above (`send_ip`) goes to a QoS flow by the
+//!   session's QoS rules (`rules`, `qos::Rules::classify`) and to the DRB
+//!   that maps the flow, else to the default DRB (TS 38.331 §6.3.2,
+//!   SDAP-Config mappedQoS-FlowsToAdd and defaultDRB). Without any rules
+//!   all packets take the default DRB.
+//! - Logical channel prioritization (TS 38.321 §5.4.3.1): each DRB has its
+//!   Bj, raised by its PBR per slot up to PBR x BSD. Channels with Bj > 0
+//!   go first, by priority, each PDU taken from Bj; then what is left of
+//!   the grant goes by priority alone. The SRBs have the priorities 1 and
+//!   its configured one, and an infinite PBR (§9.2.1 of TS 38.331).
+//!   Channels of one priority take turns PDU by PDU. The allowed-serving-
+//!   cell, SCS and PUSCH duration restrictions are not applied.
+//! - BSR (§5.4.5): data in one LCG when the TB is built gives a Short BSR,
+//!   in more a Long BSR of those LCGs; the sizes are what is left after
+//!   the TB, plus 2 octets of subheader per LCG. Where a Long BSR would
+//!   leave no room for data, a Short Truncated BSR names the LCG of the
+//!   highest priority channel with data.
 //! - Periodic CSI (TS 38.214 §5.2.1.4, TS 38.212 §6.3.1.1.2): the one
 //!   report of the CellGroupConfig, a 4-bit wideband CQI for one 1-port
 //!   NZP CSI-RS resource (no CRI, RI, PMI or LI bits), on its PUCCH
@@ -180,6 +193,27 @@ pub struct Bearer {
     pub setup: crate::rrc::bearer::DrbSetup,
     pub rlc: rlc::Am,
     pub pdcp: pdcp::Drb,
+    /// Bj of TS 38.321 §5.4.3.1, in octets
+    bj: i64,
+    /// when it last sent a PDU, as a count of PDUs: the turn among equals
+    turn: u64,
+}
+
+/// Why an IP packet has no bearer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoUl {
+    /// no QoS rule matches it: discarded (TS 24.501 §6.2.5.1.3)
+    Rule,
+    /// no DRB for its QoS flow
+    Bearer,
+}
+
+/// The uplink logical channels, the SRBs then the DRBs by their place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chan {
+    Srb1,
+    Srb2,
+    Drb(usize),
 }
 
 /// SRB2's entities and configuration.
@@ -222,9 +256,14 @@ pub struct Attach {
     pub srb2: Option<SrbBearer>,
     /// DL-DCCH messages received on SRB1 or SRB2, oldest first
     pub dcch_in: Vec<Vec<u8>>,
-    /// the DRB, once added
-    pub drb: Option<Bearer>,
-    /// IP packets the DRB delivered, oldest first
+    /// the DRBs, by drb-Identity
+    pub drbs: Vec<Bearer>,
+    /// the PDU session's QoS rules
+    pub rules: crate::qos::Rules,
+    /// the slot Bj was last raised at, and the PDUs sent on DRBs
+    bj_at: u32,
+    turns: u64,
+    /// IP packets the DRBs delivered, oldest first
     pub ip_in: Vec<Vec<u8>>,
     /// slot of the last UL grant on the C-RNTI
     pub last_grant: Option<u32>,
@@ -244,6 +283,13 @@ pub struct Attach {
     /// UL grants with the stored NDI but another TBS, taken as new TBs
     pub ul_alias: usize,
     pub srs: usize,
+    /// SR_COUNTER (TS 38.321 §5.4.4): SRs sent since the pending one was
+    /// triggered
+    sr_count: u32,
+    /// sr-ProhibitTimer: no SR before this slot
+    sr_hold: u32,
+    /// sr-TransMax SRs went unanswered: no more are sent
+    pub sr_failed: bool,
     pub csis: usize,
     /// the DL SNR for the CQI: the last NZP CSI-RS measurement (the last
     /// PDSCH DM-RS when the cell configures no CSI-RS for it)
@@ -256,12 +302,37 @@ impl Attach {
         Attach { ccch, nas, ..Default::default() }
     }
 
-    /// Set up the DRB of an RRCReconfiguration with its user plane keys.
-    pub fn add_drb(&mut self, s: crate::rrc::bearer::DrbSetup, keys: pdcp::Keys) {
-        let mut p = pdcp::Drb::new(s.drb_id, s.pdcp_ul_bits, s.pdcp_dl_bits, s.integrity, s.t_reordering);
-        p.tx = keys;
-        p.rx = keys;
-        self.drb = Some(Bearer { rlc: rlc::Am::with(s.rlc.clone()), pdcp: p, setup: s });
+    /// Put the DRBs of an RRCReconfiguration in force: `want` is all of
+    /// them. One that is there keeps its entities and takes the new mapping
+    /// and scheduling parameters; a new one gets its entities, with the user
+    /// plane keys from `keys` (asked with: integrity protected?).
+    pub fn set_drbs(
+        &mut self,
+        want: Vec<crate::rrc::bearer::DrbSetup>,
+        keys: impl Fn(bool) -> Result<pdcp::Keys, String>,
+    ) -> Result<(), String> {
+        let mut old = std::mem::take(&mut self.drbs);
+        let mut res = Ok(());
+        for s in want {
+            if let Some(i) = old.iter().position(|b| b.setup.drb_id == s.drb_id) {
+                self.drbs.push(Bearer { setup: s, ..old.remove(i) });
+                continue;
+            }
+            match keys(s.integrity) {
+                Ok(k) => {
+                    let mut p = pdcp::Drb::new(s.drb_id, s.pdcp_ul_bits, s.pdcp_dl_bits, s.integrity, s.t_reordering);
+                    (p.tx, p.rx) = (k, k);
+                    let rlc = rlc::Am::with(s.rlc.clone());
+                    self.drbs.push(Bearer { rlc, pdcp: p, setup: s, bj: 0, turn: 0 });
+                }
+                Err(e) => res = Err(format!("DRB {}: {e}", s.drb_id)),
+            }
+        }
+        self.drbs.sort_by_key(|b| b.setup.drb_id);
+        for b in old {
+            self.ip_in.extend(b.pdcp.release());
+        }
+        res
     }
 
     /// Set up SRB2 with its PDCP entity (keys from SRB1, `rrc::conn`).
@@ -279,18 +350,171 @@ impl Attach {
         true
     }
 
-    /// Queue an IP packet on the DRB; false when there is none.
-    pub fn send_ip(&mut self, pkt: &[u8]) -> bool {
-        let Some(b) = self.drb.as_mut() else { return false };
+    /// The DRB, as its place in `drbs`, that an uplink IP packet goes on.
+    pub fn ul_bearer(&self, pkt: &[u8]) -> Result<usize, NoUl> {
+        let qfi = if self.rules.rules.is_empty() { None } else { Some(self.rules.classify(pkt).ok_or(NoUl::Rule)?) };
+        let mapped = self.drbs.iter().position(|b| qfi.is_some_and(|q| b.setup.qfis.contains(&q)));
+        mapped
+            .or_else(|| self.drbs.iter().position(|b| b.setup.default_drb))
+            .or(if self.drbs.len() == 1 { Some(0) } else { None })
+            .ok_or(NoUl::Bearer)
+    }
+
+    /// Queue an IP packet on the DRB at place `i`.
+    pub fn send_on(&mut self, i: usize, pkt: &[u8]) {
+        let b = &mut self.drbs[i];
         let pdu = b.pdcp.tx(pkt);
         b.rlc.push(pdu);
-        true
+    }
+
+    /// Queue an IP packet on its DRB; false when it has none.
+    pub fn send_ip(&mut self, pkt: &[u8]) -> bool {
+        self.ul_bearer(pkt).map(|i| self.send_on(i, pkt)).is_ok()
+    }
+
+    /// The uplink logical channels there are.
+    fn chans(&self) -> Vec<Chan> {
+        let srb2 = self.srb2.as_ref().map(|_| Chan::Srb2);
+        [Chan::Srb1].into_iter().chain(srb2).chain((0..self.drbs.len()).map(Chan::Drb)).collect()
+    }
+
+    /// A channel's LCG and priority.
+    fn class(&self, ch: Chan) -> (u8, u8) {
+        match (ch, &self.srb2) {
+            (Chan::Srb1, _) | (Chan::Srb2, None) => (0, 1),
+            (Chan::Srb2, Some(b)) => (b.setup.lcg, b.setup.priority),
+            (Chan::Drb(i), _) => (self.drbs[i].setup.lcg, self.drbs[i].setup.priority),
+        }
+    }
+
+    /// A channel's waiting octets. Walks its queue: not for use per PDU.
+    fn waiting(&self, ch: Chan) -> usize {
+        match (ch, &self.srb2) {
+            (Chan::Srb1, _) => self.rlc.buffered(),
+            (Chan::Srb2, b) => b.as_ref().map_or(0, |b| b.rlc.buffered()),
+            (Chan::Drb(i), _) => self.drbs[i].rlc.buffered(),
+        }
+    }
+
+    /// The order of §5.4.3.1.3: the channels below their PBR first, then
+    /// by priority, then the one that waited longest.
+    fn rank(&self, ch: Chan) -> (bool, u8, u64) {
+        let prio = self.class(ch).1;
+        match ch {
+            Chan::Drb(i) => {
+                let b = &self.drbs[i];
+                (b.setup.pbr.is_some() && b.bj <= 0, prio, b.turn)
+            }
+            _ => (false, prio, 0),
+        }
+    }
+
+    /// An RLC PDU of at most `room` octets from a channel, with its LCID.
+    fn pull(&mut self, ch: Chan, room: usize, now: u64) -> Option<(u8, Vec<u8>)> {
+        match ch {
+            Chan::Srb1 => self.rlc.pull(room, now).map(|p| (1, p)),
+            Chan::Srb2 => self.srb2.as_mut().and_then(|b| b.rlc.pull(room, now).map(|p| (b.setup.lcid, p))),
+            Chan::Drb(i) => {
+                let b = &mut self.drbs[i];
+                let p = b.rlc.pull(room, now)?;
+                // Bj pays for what it was the reason to send
+                if b.bj > 0 {
+                    b.bj -= p.len() as i64;
+                }
+                self.turns += 1;
+                b.turn = self.turns;
+                Some((b.setup.lcid, p))
+            }
+        }
+    }
+
+    /// §5.4.3.1.3: Bj grows by PBR x the time since the last TB, up to the
+    /// bucket size PBR x BSD.
+    fn fill_buckets(&mut self, now: u32) {
+        let t = i64::from(now.saturating_sub(self.bj_at));
+        self.bj_at = now;
+        for b in &mut self.drbs {
+            let pbr = i64::from(b.setup.pbr.unwrap_or(0));
+            b.bj = (b.bj + pbr * t).min(pbr * i64::from(b.setup.bsd));
+        }
+    }
+
+    /// The subPDUs of a new TB of `tbs` octets, and the octets left waiting
+    /// (§5.4.3.1.3, §5.4.5).
+    fn fill_tb(&mut self, now: u32, tbs: usize) -> (Vec<UlSub>, usize) {
+        self.fill_buckets(now);
+        let chans = self.chans();
+        // the LCGs with data before the TB is built decide the BSR's format;
+        // (priority, LCG), the highest priority first
+        let with_data = |s: &Self| {
+            let mut v: Vec<(u8, u8)> =
+                chans.iter().filter(|&&ch| s.waiting(ch) > 0).map(|&ch| s.class(ch)).map(|(g, p)| (p, g)).collect();
+            v.sort_unstable();
+            v
+        };
+        let before = with_data(self);
+        let mut lcgs: Vec<u8> = before.iter().map(|x| x.1).collect();
+        lcgs.sort_unstable();
+        lcgs.dedup();
+        // §5.4.3.1.3 ranks a BSR MAC CE above data of every logical channel
+        // but UL-CCCH, so its octets are kept out of the data room while
+        // anything is buffered (else a full TB never carries it and the gNB
+        // only ever sees SRs). A TB of 8 octets or more must not go without
+        // data: the longest headers of one data octet take 8
+        let long = 3 + lcgs.len();
+        let long_fits = lcgs.len() > 1 && if tbs >= 8 { long + 8 <= tbs } else { long <= tbs };
+        let reserve = match lcgs.len() {
+            0 => 0,
+            _ if long_fits => long,
+            _ if tbs >= 2 => 2,
+            _ => 0,
+        };
+        let mut left = tbs - reserve;
+        let mut subs = vec![];
+        // a channel is left for good once it has nothing more that fits
+        let mut open = chans.clone();
+        while left >= 4 {
+            let Some(&ch) = open.iter().min_by_key(|&&ch| self.rank(ch)) else { break };
+            let room = if left > 257 { left - 3 } else { left - 2 };
+            let Some((lcid, p)) = self.pull(ch, room, now as u64) else {
+                open.retain(|&x| x != ch);
+                continue;
+            };
+            left -= p.len() + if p.len() < 256 { 2 } else { 3 };
+            subs.push(UlSub::Sdu(lcid, p));
+        }
+        let rest: usize = chans.iter().map(|&ch| self.waiting(ch)).sum();
+        // with nothing left a kept room carries a zero BSR, so the gNB
+        // learns that the buffer is empty
+        if reserve > 0 {
+            let size = |g: u8| {
+                let n: usize = chans.iter().filter(|&&ch| self.class(ch).0 == g).map(|&ch| self.waiting(ch)).sum();
+                if n == 0 {
+                    0
+                } else {
+                    n as u32 + 2
+                }
+            };
+            subs.push(if long_fits {
+                UlSub::LongBsr(lcgs.iter().map(|&g| (g, size(g))).collect())
+            } else if lcgs.len() > 1 {
+                let g = with_data(self).first().unwrap_or(&before[0]).1;
+                UlSub::ShortTruncBsr(g, size(g))
+            } else {
+                UlSub::ShortBsr(lcgs[0], size(lcgs[0]))
+            });
+        }
+        (subs, rest)
     }
 
     fn pending(&self) -> bool {
-        self.rlc.pending()
-            || self.srb2.as_ref().is_some_and(|b| b.rlc.pending())
-            || self.drb.as_ref().is_some_and(|b| b.rlc.pending())
+        self.chans().into_iter().any(|ch| self.waiting(ch) > 0)
+    }
+
+    /// The pending SR is cancelled: the next one counts from 0
+    /// (TS 38.321 §5.4.4).
+    fn cancel_sr(&mut self) {
+        (self.sr_count, self.sr_hold, self.sr_failed) = (0, 0, false);
     }
 
     fn drop_line(&mut self, slot: u32, what: &str, because: &str) {
@@ -518,50 +742,10 @@ impl Attach {
             self.ul_alias += 1;
         }
         let tb = if new {
-            let mut subs = vec![];
-            // §5.4.3.1.3: a BSR MAC CE ranks above data of every logical
-            // channel but UL-CCCH, so its 2 octets are kept out of the data
-            // room while anything is buffered (else a full TB never carries
-            // it and the gNB only ever sees SRs)
-            let srb2_buf = |s: &Self| s.srb2.as_ref().map_or(0, |b| b.rlc.buffered());
-            let drb_buf = |s: &Self| s.drb.as_ref().map_or(0, |b| b.rlc.buffered());
-            let buffered = self.rlc.buffered() + srb2_buf(self) + drb_buf(self);
-            let reserve = if buffered > 0 && tbs >= 2 { 2 } else { 0 };
-            let mut left = tbs - reserve;
-            // strict priority: SRB1, SRB2, the DRB; a channel is left for
-            // good once it has nothing more that fits
-            let mut stage = 0;
-            while left >= 4 && stage < 3 {
-                let room = if left > 257 { left - 3 } else { left - 2 };
-                let got = match stage {
-                    0 => self.rlc.pull(room, now as u64).map(|p| (1, p)),
-                    1 => self.srb2.as_mut().and_then(|b| b.rlc.pull(room, now as u64).map(|p| (b.setup.lcid, p))),
-                    _ => self.drb.as_mut().and_then(|b| b.rlc.pull(room, now as u64).map(|p| (b.setup.lcid, p))),
-                };
-                let Some((lcid, p)) = got else {
-                    stage += 1;
-                    continue;
-                };
-                left -= p.len() + if p.len() < 256 { 2 } else { 3 };
-                subs.push(UlSub::Sdu(lcid, p));
-            }
-            left += reserve;
-            let sdus = subs.len();
-            let srb_rest = self.rlc.buffered();
-            let srb2_rest = srb2_buf(self);
-            let rest = srb_rest + srb2_rest + drb_buf(self);
-            // with data left a BSR goes in the kept room; with none left, a
-            // kept room carries a zero BSR (a padding BSR, §5.4.5), so the
-            // gNB learns the buffer is empty
-            if (rest > 0 || reserve > 0) && left >= 2 {
-                let lcg = match (&self.srb2, &self.drb) {
-                    _ if srb_rest > 0 => 0,
-                    (Some(b), _) if srb2_rest > 0 => b.setup.lcg,
-                    (_, Some(b)) => b.setup.lcg,
-                    _ => 0,
-                };
-                subs.push(UlSub::ShortBsr(lcg, if rest == 0 { 0 } else { rest as u32 + 2 }));
-            }
+            // a new TB takes all that waits, or carries a BSR for the rest
+            self.cancel_sr();
+            let (subs, rest) = self.fill_tb(now, tbs);
+            let sdus = subs.iter().filter(|s| matches!(s, UlSub::Sdu(..))).count();
             let tb = macul::build(&subs, tbs)?;
             if sdus > 0 && self.complete.is_none() {
                 self.complete = Some(t);
@@ -667,12 +851,16 @@ impl Attach {
                         }
                     }
                 }
-                DlSub::Sdu { lcid, data } if self.drb.as_ref().is_some_and(|b| b.setup.lcid == *lcid) => {
-                    let b = self.drb.as_mut().unwrap();
+                DlSub::Sdu { lcid, data } => {
+                    let Some(b) = self.drbs.iter_mut().find(|b| b.setup.lcid == *lcid) else { continue };
                     for sdu in b.rlc.rx(data, now as u64) {
                         match b.pdcp.rx(&sdu, now as u64) {
                             Ok(v) => self.ip_in.extend(v),
-                            Err(e) => self.log.push(format!("attach drb_drop slot={now} why={}", e.replace(' ', "_"))),
+                            Err(e) => self.log.push(format!(
+                                "attach drb_drop slot={now} why={} drb={}",
+                                e.replace(' ', "_"),
+                                b.setup.drb_id
+                            )),
                         }
                     }
                 }
@@ -734,7 +922,7 @@ impl Attach {
         if let Some(b) = self.srb2.as_mut() {
             b.rlc.tick(now as u64);
         }
-        if let Some(b) = self.drb.as_mut() {
+        for b in &mut self.drbs {
             b.rlc.tick(now as u64);
             self.ip_in.extend(b.pdcp.tick(now as u64));
         }
@@ -742,10 +930,25 @@ impl Attach {
         let (sr, csi) = (d.sr.as_ref().map(|x| (x.1, x.2)), d.csi.as_ref().map(|x| (x.1, x.2)));
         let t = now + ahead;
         let recent = self.last_grant.is_some_and(|g| now < g + 40);
-        if let Some((period, off)) = sr {
-            if self.pending() && !recent && occasion(t, period, off) && !self.used.contains_key(&t) {
-                self.srs += 1;
-                self.uci.entry(t).or_default().sr = true;
+        let (sr_max, sr_prohibit) = (d.sr_max, d.sr_prohibit);
+        if !self.pending() {
+            self.cancel_sr();
+        } else if let Some((period, off)) = sr {
+            if !recent
+                && !self.sr_failed
+                && occasion(t, period, off)
+                && t >= self.sr_hold
+                && !self.used.contains_key(&t)
+            {
+                if sr_max.is_none_or(|m| self.sr_count < m) {
+                    self.sr_count += 1;
+                    self.sr_hold = t + sr_prohibit;
+                    self.srs += 1;
+                    self.uci.entry(t).or_default().sr = true;
+                } else {
+                    self.sr_failed = true;
+                    self.log.push(format!("attach sr_max slot={t} count={}", self.sr_count));
+                }
             }
         }
         if let Some((period, off)) = csi {
@@ -787,6 +990,8 @@ mod tests {
         Dedicated {
             set0: vec![f(0, 0), f(0, 6)],
             sr: Some((f(4, 0), 20, 0)),
+            sr_max: Some(4),
+            sr_prohibit: 0,
             set1: vec![],
             csi: None,
             csi_nzp: None,
@@ -891,6 +1096,74 @@ mod tests {
         assert!(!a.rlc.pending());
     }
 
+    /// An attach with its RRCSetup done at slot 10 and the RRCSetupComplete
+    /// waiting for a grant: an SR every 20 slots, sr-TransMax 4.
+    fn waiting(c: &Common, d: Dedicated) -> Attach {
+        let mut a = Attach::new([1; 6], vec![0; 30]);
+        a.on_rar(0, &rar(), c).unwrap();
+        a.on_pdsch(&pd(10, 0), Some(&[DlSub::ConRes([1; 6])]), Some((1, Ok(d))), c).unwrap();
+        a.take(u32::MAX);
+        a
+    }
+
+    /// The SR slots sent over `slots`.
+    fn sr_slots(a: &mut Attach, slots: std::ops::Range<u32>) -> Vec<u32> {
+        slots.for_each(|n| a.tick(n, 3));
+        a.take(u32::MAX).iter().map(|t| t.slot).collect()
+    }
+
+    #[test]
+    fn unanswered_requests_stop_at_sr_trans_max() {
+        let c = common();
+        let mut a = waiting(&c, ded());
+        assert_eq!(sr_slots(&mut a, 20..117), vec![40, 60, 80, 100]);
+        assert!(!a.sr_failed, "the fourth may still be answered");
+        a.tick(117, 3);
+        assert!(a.sr_failed, "the occasion at 120 finds the counter at its limit");
+        assert_eq!(a.log.last().unwrap(), "attach sr_max slot=120 count=4");
+        assert_eq!(sr_slots(&mut a, 118..400), vec![]);
+        assert_eq!(a.srs, 4);
+    }
+
+    #[test]
+    fn a_new_tb_clears_the_sr_count_and_a_retransmission_does_not() {
+        let c = common();
+        let mut a = waiting(&c, ded());
+        // 3 bytes: a BSR only, so data still waits and SRs go on
+        let d = Dci00 { fdra: 0, tdra: 0, hopping: 0, mcs: 0, ndi: 0, rv: 0, harq: 3, tpc: 1 };
+        assert_eq!(sr_slots(&mut a, 20..80).len(), 3);
+        a.on_ul_dci(81, &d, &c).unwrap();
+        a.take(u32::MAX);
+        assert_eq!(sr_slots(&mut a, 82..178), vec![140, 160, 180]);
+        // the same NDI and size: a retransmission, so the count stays at 3
+        a.on_ul_dci(181, &d, &c).unwrap();
+        a.take(u32::MAX);
+        assert_eq!(sr_slots(&mut a, 182..238), vec![240]);
+        assert_eq!(sr_slots(&mut a, 238..300), vec![]);
+        assert!(a.sr_failed);
+        // a late grant of a new TB brings the link back
+        a.on_ul_dci(301, &Dci00 { ndi: 1, ..d }, &c).unwrap();
+        assert!(!a.sr_failed);
+    }
+
+    #[test]
+    fn sr_prohibit_timer_skips_occasions_without_counting_them() {
+        let c = common();
+        let mut a = waiting(&c, Dedicated { sr_prohibit: 32, ..ded() });
+        assert_eq!(sr_slots(&mut a, 20..197), vec![40, 80, 120, 160]);
+        assert!(!a.sr_failed, "the occasion at 180 is inside the timer");
+        a.tick(197, 3);
+        assert!(a.sr_failed);
+    }
+
+    #[test]
+    fn without_sr_trans_max_there_is_no_limit() {
+        let c = common();
+        let mut a = waiting(&c, Dedicated { sr_max: None, ..ded() });
+        assert_eq!(sr_slots(&mut a, 20..2_017).len(), 99);
+        assert!(!a.sr_failed);
+    }
+
     #[test]
     fn small_grant_sends_a_bsr_and_overlaps_drop_the_pucch() {
         let c = common();
@@ -938,6 +1211,170 @@ mod tests {
         assert_eq!(a.dropped, before + 1);
     }
 
+    use crate::rrc::bearer::DrbSetup;
+
+    fn rlc18() -> rlc::Config {
+        rlc::Config {
+            sn_bits: 18,
+            t_poll_retransmit: 100,
+            poll_pdu: Some(16),
+            poll_byte: None,
+            max_retx: 32,
+            t_reassembly: 20,
+            t_status_prohibit: 10,
+        }
+    }
+
+    /// A default DRB without a PBR.
+    fn drb(drb_id: u8, lcid: u8, qfis: &[u8], priority: u8, lcg: u8) -> DrbSetup {
+        DrbSetup {
+            drb_id,
+            pdu_session: 1,
+            qfis: qfis.to_vec(),
+            default_drb: drb_id == 1,
+            pdcp_ul_bits: 18,
+            pdcp_dl_bits: 18,
+            integrity: false,
+            t_reordering: Some(220),
+            lcid,
+            rlc: rlc::Config::srb(),
+            priority,
+            pbr: Some(0),
+            bsd: 0,
+            lcg,
+        }
+    }
+
+    fn no_keys(_: bool) -> Result<pdcp::Keys, String> {
+        Ok(pdcp::Keys::default())
+    }
+
+    /// The SDUs of a TB as (LCID, octets), and its BSR.
+    fn fill(a: &mut Attach, now: u32, tbs: usize) -> (Vec<(u8, usize)>, Option<UlSub>) {
+        let (mut subs, _) = a.fill_tb(now, tbs);
+        assert_eq!(macul::build(&subs, tbs).unwrap().len(), tbs);
+        let bsr = subs.pop_if(|s| !matches!(s, UlSub::Sdu(..)));
+        let sdus = subs.iter().map(|s| if let UlSub::Sdu(l, p) = s { (*l, p.len()) } else { panic!("{s:?}") });
+        (sdus.collect(), bsr)
+    }
+
+    /// Octets per LCID.
+    fn per_lcid(sdus: &[(u8, usize)]) -> BTreeMap<u8, usize> {
+        sdus.iter().fold(BTreeMap::new(), |mut m, &(l, n)| {
+            *m.entry(l).or_default() += n;
+            m
+        })
+    }
+
+    #[test]
+    fn a_packet_takes_the_bearer_of_its_qos_flow() {
+        use crate::qos::tests::{default_rule, packet, rule, udp_rule};
+        let mut a = Attach::new([1; 6], vec![]);
+        let (cmd, bulk) = (packet(17, 4000, 7000), packet(6, 4000, 7000));
+        assert_eq!(a.ul_bearer(&bulk), Err(NoUl::Bearer));
+        a.set_drbs(vec![drb(1, 4, &[1], 9, 2), drb(2, 5, &[2], 3, 1)], no_keys).unwrap();
+        assert_eq!((a.ul_bearer(&cmd), a.ul_bearer(&bulk)), (Ok(0), Ok(0)), "no rules: the default DRB");
+        a.rules.apply(&[default_rule(), udp_rule()].concat(), &[]).unwrap();
+        assert_eq!((a.ul_bearer(&cmd), a.ul_bearer(&bulk)), (Ok(1), Ok(0)));
+        // the second DRB goes: its flow takes the default DRB
+        a.set_drbs(vec![drb(1, 4, &[1], 9, 2)], no_keys).unwrap();
+        assert_eq!(a.ul_bearer(&cmd), Ok(0));
+        // no default DRB among two: a flow none maps has no bearer
+        let b3 = drb(3, 6, &[3], 9, 2);
+        a.set_drbs(vec![DrbSetup { default_drb: false, ..drb(1, 4, &[1], 9, 2) }, b3], no_keys).unwrap();
+        assert_eq!((a.ul_bearer(&cmd), a.ul_bearer(&bulk)), (Err(NoUl::Bearer), Ok(0)));
+        // no match-all rule: what no rule matches is discarded
+        a.rules = Default::default();
+        a.rules.apply(&rule(2, 1, false, 1, &[0x31, 2, 0x30, 17], &[10, 3]), &[]).unwrap();
+        assert_eq!((a.ul_bearer(&cmd), a.ul_bearer(&bulk)), (Ok(1), Err(NoUl::Rule)));
+        assert!(!a.send_ip(&bulk));
+    }
+
+    #[test]
+    fn a_change_keeps_the_entities_and_a_release_delivers_what_waits() {
+        let mut a = Attach::new([1; 6], vec![]);
+        a.set_drbs(vec![drb(1, 4, &[1], 9, 2), drb(2, 5, &[2], 3, 1)], no_keys).unwrap();
+        a.send_on(1, &[0x45; 100]);
+        let waiting = a.drbs[1].rlc.buffered();
+        a.set_drbs(vec![drb(1, 4, &[1], 9, 2), drb(2, 5, &[2, 7], 4, 1)], no_keys).unwrap();
+        assert_eq!((a.drbs[1].rlc.buffered(), a.drbs[1].setup.priority), (waiting, 4));
+        // DL on the second bearer, with PDCP COUNT 0 missing
+        let mut dl = vec![0x80, 0, 0x80, 0, 1];
+        dl.extend_from_slice(b"late");
+        assert!(a.drbs[1].rlc.rx(&dl, 0).iter().all(|p| a.drbs[1].pdcp.rx(p, 0).unwrap().is_empty()));
+        a.set_drbs(vec![drb(1, 4, &[1], 9, 2)], no_keys).unwrap();
+        assert_eq!((a.drbs.len(), a.ip_in.clone()), (1, vec![b"late".to_vec()]));
+        // without keys a new bearer is not set up, the others stay
+        let e = a.set_drbs(vec![drb(1, 4, &[1], 9, 2), drb(2, 5, &[2], 3, 1)], |_| Err("no KgNB".into()));
+        assert_eq!((e.unwrap_err().as_str(), a.drbs.len()), ("DRB 2: no KgNB", 1));
+    }
+
+    #[test]
+    fn the_urgent_bearer_goes_first_unless_the_other_is_owed_its_rate() {
+        let two = |pbr: u32| {
+            let mut a = Attach::new([1; 6], vec![]);
+            let bulk = DrbSetup { pbr: Some(pbr), bsd: 100, ..drb(1, 4, &[1], 9, 2) };
+            a.set_drbs(vec![bulk, drb(2, 5, &[2], 3, 1)], no_keys).unwrap();
+            for _ in 0..40 {
+                a.send_on(0, &[0x45; 1000]);
+                a.send_on(1, &[0x45; 1000]);
+            }
+            a
+        };
+        // no PBR: strict priority, though the bulk was queued first
+        let mut a = two(0);
+        let (sdus, bsr) = fill(&mut a, 10, 5000);
+        assert_eq!(per_lcid(&sdus).into_keys().collect::<Vec<_>>(), [5]);
+        let left = |a: &Attach, i: usize| a.drbs[i].rlc.buffered() as u32 + 2;
+        assert_eq!(bsr, Some(UlSub::LongBsr(vec![(1, left(&a, 1)), (2, left(&a, 0))])));
+        // 100 octets per slot owed to the bulk: over 400 slots of full TBs
+        // it gets that rate, the urgent one the rest
+        let mut a = two(100);
+        let mut sum = BTreeMap::new();
+        for now in (10..410).step_by(10) {
+            for _ in 0..5 {
+                a.send_on(0, &[0x45; 1000]);
+                a.send_on(1, &[0x45; 1000]);
+            }
+            for (l, n) in per_lcid(&fill(&mut a, now, 5000).0) {
+                *sum.entry(l).or_insert(0) += n;
+            }
+        }
+        assert!((39_000..=45_000).contains(&sum[&4]), "{sum:?}");
+        assert!(sum[&5] > 140_000, "{sum:?}");
+        // idle for long: the bucket holds PBR x BSD = 10000 octets, no more
+        a.fill_buckets(100_000);
+        assert_eq!(a.drbs[0].bj, 10_000);
+    }
+
+    #[test]
+    fn equal_priorities_take_turns() {
+        let mut a = Attach::new([1; 6], vec![]);
+        a.set_drbs(vec![drb(1, 4, &[1], 9, 2), drb(2, 5, &[2], 9, 2)], no_keys).unwrap();
+        for _ in 0..20 {
+            a.send_on(0, &[0x45; 500]);
+            a.send_on(1, &[0x45; 500]);
+        }
+        let (sdus, bsr) = fill(&mut a, 10, 4200);
+        let n = per_lcid(&sdus);
+        assert!(n[&4].abs_diff(n[&5]) <= 510, "{n:?}");
+        assert!(matches!(bsr, Some(UlSub::ShortBsr(2, _))), "one LCG: {bsr:?}");
+    }
+
+    #[test]
+    fn a_small_tb_has_a_truncated_bsr_and_data() {
+        let mut a = Attach::new([1; 6], vec![]);
+        a.set_drbs(vec![drb(1, 4, &[1], 9, 2), drb(2, 5, &[2], 3, 1)], no_keys).unwrap();
+        a.send_on(0, &[0x45; 500]);
+        a.send_on(1, &[0x45; 500]);
+        let (sdus, bsr) = fill(&mut a, 10, 12);
+        assert_eq!(sdus.iter().map(|s| s.0).collect::<Vec<_>>(), [5]);
+        assert!(matches!(bsr, Some(UlSub::ShortTruncBsr(1, n)) if n > 400), "{bsr:?}");
+        let (sdus, bsr) = fill(&mut a, 11, 13);
+        assert_eq!(sdus.len(), 1);
+        assert!(matches!(bsr, Some(UlSub::LongBsr(v)) if v.len() == 2));
+    }
+
     #[test]
     fn drb_down_to_ip_in_and_ip_up_on_its_lcid() {
         let c = common();
@@ -949,29 +1386,8 @@ mod tests {
         a.on_ul_dci(30, &d, &c).unwrap();
         a.take(u32::MAX);
         assert!(!a.rlc.pending(), "the RRCSetupComplete went");
-        let rlc = rlc::Config {
-            sn_bits: 18,
-            t_poll_retransmit: 100,
-            poll_pdu: Some(16),
-            poll_byte: None,
-            max_retx: 32,
-            t_reassembly: 20,
-            t_status_prohibit: 10,
-        };
-        let s = crate::rrc::bearer::DrbSetup {
-            drb_id: 1,
-            pdu_session: 1,
-            qfis: vec![1],
-            pdcp_ul_bits: 18,
-            pdcp_dl_bits: 18,
-            integrity: false,
-            t_reordering: Some(220),
-            lcid: 4,
-            rlc,
-            priority: 5,
-            lcg: 2,
-        };
-        a.add_drb(s, pdcp::Keys::default());
+        let s = DrbSetup { rlc: rlc18(), ..drb(1, 4, &[1], 5, 2) };
+        a.set_drbs(vec![s], no_keys).unwrap();
         // DL: AMD SN 0 (18-bit, full SDU) around PDCP COUNT 0 (18-bit)
         let mut dl = vec![0xc0, 0, 0, 0x80, 0, 0];
         dl.extend_from_slice(b"pkt");
@@ -1021,22 +1437,7 @@ mod tests {
         assert!(!a.push_srb(2, vec![1]), "no SRB2 yet");
         let s = crate::rrc::bearer::SrbSetup { srb_id: 2, lcid: 2, rlc: rlc::Config::srb(), priority: 3, lcg: 1 };
         a.add_srb2(s, pdcp::Srb::new(2));
-        a.add_drb(
-            crate::rrc::bearer::DrbSetup {
-                drb_id: 1,
-                pdu_session: 1,
-                qfis: vec![1],
-                pdcp_ul_bits: 18,
-                pdcp_dl_bits: 18,
-                integrity: false,
-                t_reordering: Some(220),
-                lcid: 4,
-                rlc: rlc::Config::srb(),
-                priority: 5,
-                lcg: 2,
-            },
-            pdcp::Keys::default(),
-        );
+        a.set_drbs(vec![drb(1, 4, &[1], 5, 2)], no_keys).unwrap();
         // DL: AMD SN 0 (12-bit, full SDU, no poll) around a PDCP SRB PDU
         let mut dl = vec![0x80, 0];
         dl.extend(pdcp::Srb::new(2).tx(b"dcch"));
@@ -1051,6 +1452,7 @@ mod tests {
         assert_eq!(tb[0] & 0x3f, 2, "SRB2 first");
         let next = 2 + tb[1] as usize;
         assert_eq!(tb[next] & 0x3f, 4, "then the DRB");
+        assert_eq!(long_bsr(tb), Some(vec![0b110, 0, 0]), "both LCGs had data, none is left");
         // a backlog on SRB2 alone: the BSR names SRB2's LCG
         for _ in 0..20 {
             assert!(a.push_srb(2, vec![0x22; 1000]));
@@ -1063,11 +1465,21 @@ mod tests {
 
     /// The Short BSR octet of a UL MAC PDU, if it has one.
     fn short_bsr(tb: &[u8]) -> Option<u8> {
+        ce(tb, macul::LCID_SHORT_BSR).map(|b| b[0])
+    }
+
+    /// A Long BSR's octets after its length.
+    fn long_bsr(tb: &[u8]) -> Option<Vec<u8>> {
+        ce(tb, macul::LCID_LONG_BSR).map(|b| b[1..1 + b[0] as usize].to_vec())
+    }
+
+    /// What follows the subheader octet of the MAC CE `want`.
+    fn ce(tb: &[u8], want: u8) -> Option<&[u8]> {
         let mut i = 0;
         while i < tb.len() {
             let lcid = tb[i] & 0x3f;
             match lcid {
-                macul::LCID_SHORT_BSR => return Some(tb[i + 1]),
+                _ if lcid == want => return Some(&tb[i + 1..]),
                 macul::LCID_PADDING => return None,
                 _ if tb[i] & 0x40 != 0 => i += 3 + ((tb[i + 1] as usize) << 8 | tb[i + 2] as usize),
                 _ => i += 2 + tb[i + 1] as usize,
