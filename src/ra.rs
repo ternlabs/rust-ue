@@ -4,7 +4,9 @@
 //! The random access choices of the MAC entity (TS 38.321 V15 §5.1): which
 //! contention-based preamble each transmission uses (§5.1.2), and how long
 //! to hold off after a failed attempt, from the Backoff Indicator (§5.1.4,
-//! §5.1.5, Table 7.2-1). Time is in slots (ms at 15 kHz), counted from the
+//! §5.1.5, Table 7.2-1); the transmission counter and the power ramping of
+//! the next preamble (§5.1.1, §5.1.3), and the Random Access problem once
+//! preambleTransMax transmissions have failed (§5.1.4). Time is in slots (ms at 15 kHz), counted from the
 //! received stream; the randomness comes from a seeded `Rng`, so the same
 //! run makes the same choices.
 //!
@@ -59,11 +61,38 @@ pub struct Ra {
     /// no preamble before this slot (the backoff time drawn on a failure)
     hold_until: u32,
     sent: u32,
+    /// PREAMBLE_TRANSMISSION_COUNTER (§5.1.1: 1 at the start)
+    tx_counter: u32,
+    /// preambleTransMax (TS 38.331 RACH-ConfigGeneric)
+    trans_max: u32,
+    /// PREAMBLE_POWER_RAMPING_STEP, dB
+    ramp_step_db: u8,
 }
+
+/// preambleTransMax and powerRampingStep when SIB1 is not in yet (both are
+/// mandatory in RACH-ConfigGeneric, so a cell always gives its own)
+const TRANS_MAX_DEFAULT: u32 = 10;
+const RAMP_STEP_DEFAULT_DB: u8 = 2;
 
 impl Ra {
     pub fn new(rng: Rng, pick: Pick) -> Ra {
-        Ra { rng, pick, n_cb: 64, backoff: 0, hold_until: 0, sent: 0 }
+        Ra {
+            rng,
+            pick,
+            n_cb: 64,
+            backoff: 0,
+            hold_until: 0,
+            sent: 0,
+            tx_counter: 1,
+            trans_max: TRANS_MAX_DEFAULT,
+            ramp_step_db: RAMP_STEP_DEFAULT_DB,
+        }
+    }
+
+    /// SIB1's preambleTransMax and powerRampingStep (dB).
+    pub fn set_ramping(&mut self, trans_max: u32, step_db: u8) {
+        self.trans_max = trans_max.max(1);
+        self.ramp_step_db = step_db;
     }
 
     /// SIB1's number of contention-based preambles for SSB 0.
@@ -72,9 +101,31 @@ impl Ra {
     }
 
     /// §5.1.1: a new Random Access procedure sets PREAMBLE_BACKOFF to 0 ms
-    /// (a hold already drawn stays).
+    /// and both counters to 1 (a hold already drawn stays).
     pub fn new_procedure(&mut self) {
         self.backoff = 0;
+        self.tx_counter = 1;
+    }
+
+    /// PREAMBLE_TRANSMISSION_COUNTER.
+    pub fn counter(&self) -> u32 {
+        self.tx_counter
+    }
+
+    /// §5.1.4, §5.1.5: the failure just counted made the counter
+    /// preambleTransMax + 1, where the MAC indicates a Random Access problem
+    /// to upper layers (on the SpCell the procedure goes on).
+    pub fn problem(&self) -> bool {
+        self.tx_counter == self.trans_max + 1
+    }
+
+    /// The power ramping of the next preamble over the first one, dB
+    /// (§5.1.3: (PREAMBLE_POWER_RAMPING_COUNTER − 1) × PREAMBLE_POWER_RAMPING_STEP).
+    /// The ramping counter goes up with the transmission counter: with one
+    /// SSB and one transmit filter, no change of SSB or suspension from the
+    /// lower layers (TS 38.213 §7.4) holds it back.
+    pub fn ramp_db(&self) -> f32 {
+        (self.tx_counter - 1) as f32 * self.ramp_step_db as f32
     }
 
     /// A RAR on our RA-RNTI (§5.1.4): its BI subheader sets
@@ -84,10 +135,11 @@ impl Ra {
     }
 
     /// The attempt failed at slot `now`: no RAR with our RAPID in the window
-    /// (§5.1.4), or contention resolution lost (§5.1.5). The next preamble
-    /// waits a backoff time drawn uniformly in 0..=PREAMBLE_BACKOFF.
-    /// Returns the drawn wait, slots.
+    /// (§5.1.4), or contention resolution lost (§5.1.5): the transmission
+    /// counter goes up by 1, and the next preamble waits a backoff time drawn
+    /// uniformly in 0..=PREAMBLE_BACKOFF. Returns the drawn wait, slots.
     pub fn failed(&mut self, now: u32) -> u32 {
+        self.tx_counter += 1;
         let wait = if self.backoff == 0 { 0 } else { self.rng.upto(self.backoff as u64) as u32 };
         self.hold_until = self.hold_until.max(now + wait);
         wait
@@ -169,5 +221,23 @@ mod tests {
         assert_eq!(r.failed(1_001), 0);
         assert_eq!(r.hold_until(), h, "the hold already drawn stays");
         assert_eq!(h, 2_000);
+    }
+
+    #[test]
+    fn counter_ramping_and_problem_at_trans_max_plus_1() {
+        let mut r = Ra::new(Rng::new(5), Pick::Random);
+        r.set_ramping(3, 4); // n3, dB4
+        assert_eq!((r.counter(), r.ramp_db()), (1, 0.0));
+        r.failed(10);
+        assert_eq!((r.counter(), r.ramp_db(), r.problem()), (2, 4.0, false));
+        r.failed(20);
+        r.failed(30);
+        assert_eq!((r.counter(), r.ramp_db()), (4, 12.0));
+        assert!(r.problem(), "the third failure of n3 indicates the problem");
+        r.failed(40);
+        assert!(!r.problem(), "indicated once; the counter goes on");
+        assert_eq!(r.ramp_db(), 16.0);
+        r.new_procedure();
+        assert_eq!((r.counter(), r.ramp_db(), r.problem()), (1, 0.0, false));
     }
 }

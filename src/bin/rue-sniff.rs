@@ -60,7 +60,7 @@ usage: rue-sniff (--in DIR | --dl ADDR [--ul-bind ADDR] [--ul-lead N] [--timeout
                   [--k HEX (--opc HEX | --op HEX) [--dnn NAME [--sst N]
                   [--ping N [--ping-every-ms MS] [--ping-dst A.B.C.D]]
                   [--tun NAME [--tun-mtu M] [--tun-route CIDR]...]]]
-                  [--recover [--rlm-qout-db Q] [--rlm-qin-db Q] [--ra-retry-ms MS]]]
+                  [--recover [--rlm-qout-db Q] [--rlm-qin-db Q]]] [--prach-ramp-max-db DB]
 
   --in DIR        a rue-capture directory (manifest.txt + iq.cf32)
   --dl ADDR       live: the broker's DL bind for this UE slot
@@ -102,8 +102,11 @@ usage: rue-sniff (--in DIR | --dl ADDR [--ul-bind ADDR] [--ul-lead N] [--timeout
                   expiry (SIB1), or T310 expiry. T310 runs on radio link
                   monitoring of the CSI-RS SNR: out-of-sync below --rlm-qout-db (default
                   -8), in-sync above --rlm-qin-db (default -6), with
-                  SIB1's T310, N310 and N311. A random access whose preambles
-                  all went unanswered is tried again MS later (default 1000)
+                  SIB1's T310, N310 and N311. The random access goes on
+                  until a RAR comes (TS 38.321 §5.1.4): no limit of N
+                  preambles, each one after the last one's RAR window and
+                  its backoff; preambleTransMax failures are logged as
+                  ra_problem. --ra-retry-ms is still taken and ignored
   --recover-fresh with --recover: always the initial registration
   --seed N        with --attach: the UE's random choices (the RRCSetupRequest
                   identity unless --random-id, the preambles, the backoff)
@@ -128,6 +131,10 @@ usage: rue-sniff (--in DIR | --dl ADDR [--ul-bind ADDR] [--ul-lead N] [--timeout
                   started S samples early (N_TA,offset; default sib1: from
                   SIB1's n-TimingAdvanceOffset),
                   the first one --prach-start-ms (default 0) after the cell is found
+  --prach-ramp-max-db DB
+                  with --attach: each failed attempt ramps the next preamble
+                  by SIB1's powerRampingStep (TS 38.321 §5.1.3), up to DB over
+                  --prach-rms (default 0: no ramping), our stand-in for P_CMAX
   --ta-max T      the largest RAR TA the gate takes (default 3)
   --attach        live, with --ul-bind: random access then RRC setup:
                   preambles as --prach (default 3, stopping at our RAR), Msg3
@@ -825,6 +832,18 @@ fn dcch_step(x: &mut Attach, c: &mut Conn, m: &mut Mm, now: u32, err: &mut Vec<S
     }
 }
 
+/// A failed random access attempt (TS 38.321 §5.1.4, §5.1.5): its backoff
+/// wait, and the Random Access problem logged when the counter reaches
+/// preambleTransMax + 1.
+fn ra_failed(ra: &mut Ra, now: u32) -> u32 {
+    let wait = ra.failed(now);
+    if ra.problem() {
+        say!("ra_problem slot={now} counter={}", ra.counter());
+        ev!(now, "ra_problem", "counter={}", ra.counter());
+    }
+    wait
+}
+
 /// What the command line fixes for the whole run.
 struct Opts {
     dump: bool,
@@ -849,7 +868,9 @@ struct Opts {
     ta_max: u16,
     q_out_db: f32,
     q_in_db: f32,
-    ra_retry_ms: u32,
+    /// the most power ramping a preamble gets, dB: our stand-in for P_CMAX
+    /// (TS 38.213 §7.4), as the stream has no absolute power
+    prach_ramp_max_db: f32,
     f0_hz: u64,
 }
 
@@ -1126,7 +1147,7 @@ impl Run {
         // and stays in the same procedure, PREAMBLE_BACKOFF kept; any other
         // cause starts a new one (§5.1.1)
         if cause == "contention-lost" {
-            let wait = self.ra.failed(now);
+            let wait = ra_failed(&mut self.ra, now);
             say!("ra_fail slot={now} cause=contention-lost backoff_wait={wait} hold_until={}", self.ra.hold_until());
             ev!(now, "ra_fail", "cause=contention-lost wait={wait}");
         } else {
@@ -1178,7 +1199,7 @@ impl Run {
             for m in self.sent.iter_mut().rev().take(4) {
                 if m.ta.is_none() && !m.failed && now > m.slot + c.ra_window + 2 {
                     m.failed = true;
-                    let wait = self.ra.failed(now);
+                    let wait = ra_failed(&mut self.ra, now);
                     ev!(now, "ra_fail", "preamble={} wait={wait}", m.preamble);
                     say!(
                         "ra_fail slot={now} preamble={} backoff_wait={wait} hold_until={}",
@@ -1190,18 +1211,11 @@ impl Run {
         }
         let o = &self.o;
         let started = self.acquired_at.is_some_and(|at| s.pos >= at + o.prach_start_ms * SRATE / 1000);
-        let unanswered = self.ses.att.as_ref().is_some_and(|x| x.rnti.is_none());
-        if o.recover
-            && unanswered
-            && self.sent.len() - self.ses.prach_base >= o.prach_n
-            && self.sent.last().is_some_and(|p| now >= p.slot + o.ra_retry_ms)
-        {
-            say!("recover ra_retry slot={now} preambles={}", self.sent.len() - self.ses.prach_base);
-            self.ses.prach_base = self.sent.len();
-        }
-        // the attach stops sending preambles once its RAR is in
-        let want_prach =
-            o.prach_n > self.sent.len() - self.ses.prach_base && self.ses.att.as_ref().is_none_or(|x| x.rnti.is_none());
+        // the attach stops sending preambles once its RAR is in; with
+        // --recover there is no limit, as the MAC goes on after
+        // preambleTransMax (§5.1.4), else --prach N bounds the test
+        let want_prach = (o.recover || o.prach_n > self.sent.len() - self.ses.prach_base)
+            && self.ses.att.as_ref().is_none_or(|x| x.rnti.is_none());
         if let (Some(x), Some(cm), true) = (self.ses.att.as_mut(), &self.ses.common, self.tx.serve.is_some()) {
             x.tick(now, SR_AHEAD);
             self.tx.flush(x, cm, s.pos, now, now + SR_AHEAD - 1, &mut self.att_err);
@@ -1221,6 +1235,9 @@ impl Run {
             self.prach_ta_done = true;
             if let Some(n) = c.cb_preambles {
                 self.ra.set_cb_preambles(n);
+            }
+            if let Some((n, d)) = c.ra_ramping {
+                self.ra.set_ramping(n, d);
             }
             // TS 38.211 §4.3.1 N_TA,offset; TS 38.213 §4.2: n-TimingAdvanceOffset when SIB1 gives it
             if o.ta_offset_arg.is_none() {
@@ -1247,9 +1264,12 @@ impl Run {
             return;
         }
         // the next preamble is drawn once, its waveform made well before its occasion
+        // TS 38.321 §5.1.3, TS 38.213 §7.4: the ramping over the first
+        // preamble, up to our P_CMAX stand-in
+        let ramp_db = self.ra.ramp_db().min(o.prach_ramp_max_db.max(0.0));
         if self.prach_wave.is_none() {
             let p = self.ra.next_preamble();
-            match prach_setup(c, p, o.prach_rms) {
+            match prach_setup(c, p, o.prach_rms * 10f32.powf(ramp_db / 20.0)) {
                 Ok(w) => self.prach_wave = Some((p, w)),
                 Err(e) => {
                     say!("prach error={e}");
@@ -1277,8 +1297,9 @@ impl Run {
             let ok = u.stats.schedule(Burst { pos, samples: w });
             ev!(t, "prach", "preamble={preamble}");
             say!(
-                "prach sched n={} sfn={sfn} slot={n} ra_rnti=0x{ra_rnti:04x} preamble={preamble} pos={pos} ta_offset={ta_offset} ok={ok}",
+                "prach sched n={} sfn={sfn} slot={n} ra_rnti=0x{ra_rnti:04x} preamble={preamble} pos={pos} ta_offset={ta_offset} ok={ok} counter={} ramp_db={ramp_db}",
                 self.sent.len(),
+                self.ra.counter(),
             );
             self.sent.push(Sent { slot: t, ra_rnti, preamble, ta: None, failed: false });
         }
@@ -1840,7 +1861,7 @@ impl Run {
             self.ra.on_rar(r.backoff);
         }
         if unusable {
-            let wait = self.ra.failed(now);
+            let wait = ra_failed(&mut self.ra, now);
             say!("ra_fail slot={now} cause=msg3-unbuildable backoff_wait={wait} hold_until={}", self.ra.hold_until());
             ev!(now, "ra_fail", "cause=msg3-unbuildable wait={wait}");
         }
@@ -2290,7 +2311,9 @@ fn run() -> Result<ExitCode, String> {
     let recover_fresh = a.flag("recover-fresh");
     let q_out_db: f32 = a.num("rlm-qout-db", rue::rlm::Q_OUT_DB)?;
     let q_in_db: f32 = a.num("rlm-qin-db", rue::rlm::Q_IN_DB)?;
-    let ra_retry_ms: u32 = a.num("ra-retry-ms", 1000)?;
+    // the old batch pause, still given by the lab's scripts: taken, ignored
+    let _ = a.opt("ra-retry-ms")?;
+    let prach_ramp_max_db: f32 = a.num("prach-ramp-max-db", 0.0)?;
     let pdcch_list: usize = a.num("pdcch-list", LIST_PER_SLOT)?;
     let pdcch_gate: Option<f32> =
         a.opt("pdcch-gate")?.map(|v| v.parse().map_err(|_| "--pdcch-gate: a number")).transpose()?;
@@ -2328,7 +2351,7 @@ fn run() -> Result<ExitCode, String> {
         ta_max,
         q_out_db,
         q_in_db,
-        ra_retry_ms,
+        prach_ramp_max_db,
         f0_hz: dl_arfcn as u64 * 5_000,
     };
     let (att, mm) = match attach_on {

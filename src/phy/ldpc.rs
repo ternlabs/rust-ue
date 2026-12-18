@@ -296,7 +296,7 @@ impl Code {
     ) -> Option<(Vec<u8>, usize)> {
         assert_eq!(llr.len(), self.n_vars());
         let (z, groups) = (self.z, self.groups(llr));
-        let Scratch { w8, w16, hard, acc, pick, counts } = s;
+        let Scratch { w8, w16, sp, hard, acc, pick, counts } = s;
         if max_iter == 0 {
             return self.layered(llr, groups, 0, w16, hard, acc);
         }
@@ -316,7 +316,25 @@ impl Code {
         }
         let r = self.layered(llr, groups, max_iter, w16, hard, acc);
         counts.iters += r.as_ref().map_or(max_iter, |x| x.1) as u64;
+        if r.is_some() || !self.by_sum_product(groups) {
+            return r;
+        }
+        counts.sp += 1;
+        let r = self.sum_product(llr, groups, max_iter, sp);
+        counts.iters += r.as_ref().map_or(max_iter, |x| x.1) as u64;
+        counts.sp_failed += r.is_none() as u64;
         r
+    }
+
+    /// Whether a block of this code with `groups` active row groups that
+    /// min-sum could not decode is decoded again by sum-product: low-rate
+    /// base graph 2 codes of up to `SP_MAX_K` bits. Offline (rue-bler,
+    /// MCS 0-4, 80-456 bit blocks, true-scale LLRs) sum-product moves the
+    /// 10% BLER point 0.3-0.4 dB lower than min-sum, at 3-10 times the
+    /// cost of a failed min-sum decode (0.5-1.6 ms dev for a failing block),
+    /// too much for larger blocks.
+    fn by_sum_product(&self, groups: usize) -> bool {
+        self.bg == Bg::Two && groups >= 18 && self.bg.kb() * self.z <= SP_MAX_K
     }
 
     /// Row groups whose own parity column carries information (at least
@@ -337,16 +355,20 @@ impl Code {
         hard: &mut Vec<u8>,
         acc: &mut Vec<u8>,
     ) -> Option<(Vec<u8>, usize)> {
-        // Check-to-variable scaling: x 0.75, or for base graph 1 codes with
-        // at least 18 active row groups (rate about 0.58 or lower) x 0.875
-        // less an offset of MEAN_Q / 8. In offline AWGN sweeps (rue-bler,
-        // MCS 0-27, 4 and 52 RBs) the second form needs 5-11% fewer
-        // iterations there at an equal or lower BLER; at higher rates the
-        // offset is too large for the few check rows, and small base graph
-        // 2 blocks lose a little, so both keep x 0.75. In 8 bits the offset
-        // rounds to 1 and x 0.875 leaves magnitudes under 8 as they are, so
-        // the low-rate form is in effect "less 1"; offline (rue-bler, MCS
-        // 5-12, 52 RBs) it fails fewer 8-bit attempts and runs fewer
+        // Check-to-variable scaling, for codes with at least 18 active row
+        // groups (base graph 1 rate about 0.58 or lower, base graph 2 about
+        // 0.36 or lower): x 0.875 less an offset, MEAN_Q / 8 in base graph
+        // 1 and MEAN_Q / 4 in base graph 2; otherwise x 0.75. In offline
+        // AWGN sweeps (rue-bler, MCS 0-27, 4 and 52 RBs) the base graph 1
+        // form needs 5-11% fewer iterations at an equal or lower BLER. In
+        // base graph 2 (rue-bler, MCS 0-4, 3-40 RBs) the larger offset
+        // moves the 10% BLER point 0.15-0.3 dB lower than x 0.75 does, with
+        // fewer iterations, and it beats x 0.875 less MEAN_Q / 8 and x 0.75
+        // less MEAN_Q / 8. At higher rates an offset is too large for the
+        // few check rows (base graph 2 MCS 6-12 lose 0.5 dB or more), so
+        // both keep x 0.75. In 8 bits x 0.875 leaves magnitudes under 8 as
+        // they are, so the low-rate forms are in effect "less 1" and "less
+        // 2"; offline they fail fewer 8-bit attempts and run fewer
         // iterations than x 0.75 or x 0.875 with no offset. The shift is a
         // constant of each instance: AVX2 has no variable shift of 8-bit
         // lanes, and a constant one is cheaper for both widths.
@@ -357,8 +379,12 @@ impl Code {
         // than 32 at Z of 208 and more, but padding a small Z to 128
         // wastes most of the work (Z = 22: 68 us against 41), so a small Z
         // takes 32.
-        let low_rate = self.bg == Bg::One && groups >= 18;
-        let off = if low_rate { T::quant(T::MEAN_Q / 8.0) } else { T::ZERO };
+        let low_rate = groups >= 18;
+        let off = match (low_rate, self.bg) {
+            (false, _) => T::ZERO,
+            (true, Bg::One) => T::quant(T::MEAN_Q / 8.0),
+            (true, Bg::Two) => T::quant(T::MEAN_Q / 4.0),
+        };
         match (low_rate, self.z < 128) {
             (true, true) => self.layered_by::<T, 3, 32>(llr, groups, max_iter, off, w, hard, acc),
             (true, false) => self.layered_by::<T, 3, 128>(llr, groups, max_iter, off, w, hard, acc),
@@ -486,6 +512,171 @@ impl Code {
         }
         None
     }
+
+    /// Layered sum-product (belief propagation), in floating point: the
+    /// exact check update (Gallager; Kschischang, Frey and Loeliger 2001)
+    /// in the form |L_e| = phi(sum over the other edges of phi(|L_i|)),
+    /// phi(x) = -ln tanh(x / 2) = ln((1 + e^-x) / (1 - e^-x)), which is
+    /// its own inverse, and the sign the product of the other edges'
+    /// signs. Unlike min-sum it depends on the LLRs' scale: they must be
+    /// log likelihood ratios, ln P(0)/P(1), not values in proportion to
+    /// them. The same schedule, lanes and stopping rule as `layered_by`.
+    fn sum_product(&self, llr: &[f32], groups: usize, max_iter: usize, w: &mut SpWork) -> Option<(Vec<u8>, usize)> {
+        const W: usize = 16;
+        let (z, kb) = (self.z, self.bg.kb());
+        let rows = &self.rows[..groups];
+        let SpWork { l, msg, q, f, hard, acc } = w;
+        let active = (kb + groups) * z;
+        l.clear();
+        l.extend(llr[..active].iter().map(|v| v.clamp(-SP_LIM, SP_LIM)));
+        let zp = z.div_ceil(W) * W;
+        let edges: usize = rows.iter().map(|r| r.len()).sum();
+        msg.clear();
+        msg.resize(edges * zp, 0.0);
+        hard.resize(active, 0);
+        let deg_max = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        q.resize(deg_max * zp, 0.0);
+        f.resize(deg_max * W, 0.0);
+        for it in 1..=max_iter {
+            let mut at = 0;
+            for row in rows {
+                let deg = row.len();
+                let m = &mut msg[at * zp..(at + deg) * zp];
+                at += deg;
+                let q = &mut q[..deg * zp];
+                for (e, &(j, p)) in row.iter().enumerate() {
+                    // check r reads variable (r + p) mod z of column j
+                    let qe = &mut q[e * zp..e * zp + z];
+                    let col = &l[j * z..(j + 1) * z];
+                    qe[..z - p].copy_from_slice(&col[p..]);
+                    qe[z - p..].copy_from_slice(&col[..p]);
+                }
+                for c in (0..zp).step_by(W) {
+                    // per check of the block: the sum of phi over its
+                    // edges and the parity of their signs
+                    let (mut sum, mut neg) = ([0f32; W], [false; W]);
+                    for e in 0..deg {
+                        let o = e * zp + c;
+                        let qe: &mut [f32; W] = (&mut q[o..o + W]).try_into().unwrap();
+                        let me: &[f32; W] = m[o..o + W].try_into().unwrap();
+                        let fe: &mut [f32; W] = (&mut f[e * W..(e + 1) * W]).try_into().unwrap();
+                        for k in 0..W {
+                            // variable-to-check: the variable less this
+                            // check's last message
+                            let t = qe[k] - me[k];
+                            qe[k] = t;
+                            fe[k] = phi(t.abs());
+                            sum[k] += fe[k];
+                            neg[k] ^= t < 0.0;
+                        }
+                    }
+                    for e in 0..deg {
+                        let o = e * zp + c;
+                        let qe: &mut [f32; W] = (&mut q[o..o + W]).try_into().unwrap();
+                        let me: &mut [f32; W] = (&mut m[o..o + W]).try_into().unwrap();
+                        let fe: &[f32; W] = f[e * W..(e + 1) * W].try_into().unwrap();
+                        for k in 0..W {
+                            let t = qe[k];
+                            // the other edges: their phi sum, their sign
+                            let mag = phi(sum[k] - fe[k]);
+                            let mv = if neg[k] ^ (t < 0.0) { -mag } else { mag };
+                            me[k] = mv;
+                            qe[k] = (t + mv).clamp(-SP_LIM, SP_LIM);
+                        }
+                    }
+                }
+                for (e, &(j, p)) in row.iter().enumerate() {
+                    let qe = &q[e * zp..e * zp + z];
+                    let col = &mut l[j * z..(j + 1) * z];
+                    col[p..].copy_from_slice(&qe[..z - p]);
+                    col[..p].copy_from_slice(&qe[z - p..]);
+                }
+            }
+            for (h, &v) in hard.iter_mut().zip(l.iter()) {
+                *h = (v < 0.0) as u8;
+            }
+            if self.check_with(hard, groups, acc) {
+                return Some((hard[..kb * z].to_vec(), it));
+            }
+        }
+        None
+    }
+}
+
+/// The largest K (systematic bits, fillers included) decoded again by
+/// sum-product.
+const SP_MAX_K: usize = 640;
+
+/// LLR magnitudes are held below this in the sum-product decoder: past it
+/// phi is below 2e-13, too small to change a sum of phi.
+const SP_LIM: f32 = 30.0;
+
+/// phi(x) = ln((1 + e^-x) / (1 - e^-x)) for x >= 0, to about 2e-6
+/// relative, in operations that vectorise (no library call). x is held
+/// within [1e-6, SP_LIM]: phi(0) is infinite.
+#[inline(always)]
+fn phi(x: f32) -> f32 {
+    let x = x.clamp(1e-6, SP_LIM);
+    let u = exp_neg(x);
+    // 1 - e^-x: below 0.25 from its series (to x^5, error below 2e-6
+    // relative), where the difference would lose most of its digits
+    let series = x * (1.0 - x * (0.5 - x * (1.0 / 6.0 - x * (1.0 / 24.0 - x / 120.0))));
+    let v = if x < 0.25 { series } else { 1.0 - u };
+    // phi = 2 atanh(u): for u <= 1/3 from its series, as the ratio would
+    // be near 1 and keep few digits of its distance from 1
+    let large = 2.0 * atanh_series(u);
+    if u <= 1.0 / 3.0 {
+        large
+    } else {
+        ln_ge1((2.0 - v) / v)
+    }
+}
+
+/// atanh(s) for |s| <= 1/3, to the s^11 term (error below 2e-7 relative).
+#[inline(always)]
+fn atanh_series(s: f32) -> f32 {
+    let s2 = s * s;
+    s * (1.0 + s2 * (1.0 / 3.0 + s2 * (1.0 / 5.0 + s2 * (1.0 / 7.0 + s2 * (1.0 / 9.0 + s2 / 11.0)))))
+}
+
+/// e^-x for x in [0, 88]: 2^v, v = -x log2(e), as 2^n times a degree-9
+/// polynomial in the fraction (Taylor series of e^g, g = f ln 2 with f
+/// in [0, 1): error below 2e-7 relative).
+#[inline(always)]
+fn exp_neg(x: f32) -> f32 {
+    let v = -x * std::f32::consts::LOG2_E;
+    let n = v.floor();
+    let g = (v - n) * std::f32::consts::LN_2;
+    let p = 1.0
+        + g * (1.0
+            + g * (0.5
+                + g * (1.0 / 6.0
+                    + g * (1.0 / 24.0
+                        + g * (1.0 / 120.0
+                            + g * (1.0 / 720.0 + g * (1.0 / 5040.0 + g * (1.0 / 40320.0 + g / 362880.0))))))));
+    p * f32::from_bits(((n as i32 + 127) as u32) << 23)
+}
+
+/// ln r for finite r >= 1: the exponent times ln 2, plus ln m for the
+/// mantissa m in [1, 2) as 2 atanh(s), s = (m - 1) / (m + 1) <= 1/3, to
+/// the s^9 term (error below 1e-6).
+#[inline(always)]
+fn ln_ge1(r: f32) -> f32 {
+    let b = r.to_bits();
+    let e = ((b >> 23) as i32 - 127) as f32;
+    let m = f32::from_bits((b & 0x007F_FFFF) | 0x3F80_0000);
+    e * std::f32::consts::LN_2 + 2.0 * atanh_series((m - 1.0) / (m + 1.0))
+}
+
+/// Working memory of the sum-product decoder.
+#[derive(Default)]
+struct SpWork {
+    l: Vec<f32>,
+    msg: Vec<f32>,
+    q: Vec<f32>,
+    f: Vec<f32>,
+    hard: Vec<u8>,
+    acc: Vec<u8>,
 }
 
 /// A fixed-point width of the decoder. Sums saturate, and values stay
@@ -587,6 +778,7 @@ struct Work<T> {
 pub struct Scratch {
     w8: Work<i8>,
     w16: Work<i16>,
+    sp: SpWork,
     hard: Vec<u8>,
     acc: Vec<u8>,
     pick: Pick,
@@ -605,6 +797,10 @@ pub struct Counts {
     pub wrong8: u64,
     /// blocks that went straight to the 16-bit decoder
     pub skipped8: u64,
+    /// blocks the 16-bit decoder did not decode that went on to sum-product
+    pub sp: u64,
+    /// of those, blocks sum-product did not decode either
+    pub sp_failed: u64,
     /// iterations run, both widths (`max_iter` for each failed attempt)
     pub iters: u64,
 }
@@ -1174,5 +1370,61 @@ mod tests {
             assert!(p.try8(a), "block {i}");
             p.note(i % 20 == 0);
         }
+    }
+
+    #[test]
+    fn phi_matches_the_library_and_is_its_own_inverse() {
+        let mut x = 1e-5f64;
+        while x < 30.0 {
+            let want = ((1.0 + (-x).exp()) / (1.0 - (-x).exp())).ln();
+            let got = phi(x as f32) as f64;
+            assert!((got - want).abs() <= 4e-6 * want + 1e-12, "phi({x}) = {got}, want {want}");
+            if (0.01..10.0).contains(&x) {
+                let back = phi(phi(x as f32)) as f64;
+                assert!((back - x).abs() < 1e-4 * x + 1e-6, "phi(phi({x})) = {back}");
+            }
+            x *= 1.07;
+        }
+        assert!(phi(0.0).is_finite() && phi(1e9) >= 0.0);
+    }
+
+    /// At a low-rate base graph 2 code near its threshold, sum-product
+    /// decodes more blocks than min-sum, and the decoder runs it on the
+    /// blocks min-sum leaves, so it loses none that either decodes.
+    #[test]
+    fn sum_product_decodes_blocks_min_sum_leaves() {
+        let (bg, z) = (Bg::Two, 18);
+        let code = Code::new(bg, z);
+        let k_prime = 104;
+        // QPSK Es/N0 -5.5 dB, one real dimension per bit: LLR = 2 y / s^2
+        let var = 10f32.powf(0.55);
+        let (mut ms_fail, mut sp_fail, mut both_fail) = (0, 0, 0);
+        let mut s = Scratch::default();
+        let trials = 200u32;
+        for t in 0..trials {
+            let mut c = bits(k_prime, 1000 + t);
+            c.resize(bg.kb() * z, NULL);
+            let d = code.encode(&c);
+            let noise = gauss(d.len(), var.sqrt(), 7 + t as u64);
+            // the 2Z punctured bits first, at 0; d covers the rest
+            let mut llr = vec![0f32; 2 * z];
+            llr.extend(d.iter().zip(&noise).map(|(&b, &n)| 2.0 * (1.0 - 2.0 * (b == 1) as u8 as f32 + n) / var));
+            assert_eq!(llr.len(), code.n_vars());
+            llr[k_prime..bg.kb() * z].fill(1e6);
+            let groups = code.groups(&llr);
+            assert!(code.by_sum_product(groups));
+            let right = |r: Option<(Vec<u8>, usize)>| r.is_some_and(|(b, _)| b[..k_prime] == c[..k_prime]);
+            let (mut hard, mut acc) = (vec![], vec![]);
+            let ms = right(code.layered(&llr, groups, 25, &mut Work::<i16>::default(), &mut hard, &mut acc));
+            let sp = right(code.sum_product(&llr, groups, 25, &mut SpWork::default()));
+            let both = right(code.decode_with(&llr, 25, &mut s));
+            ms_fail += !ms as u32;
+            sp_fail += !sp as u32;
+            both_fail += !both as u32;
+            assert!(both || !(ms || sp), "trial {t}: one decoder decodes it, the pair does not");
+        }
+        assert!(sp_fail + 10 < ms_fail, "sum-product {sp_fail} failures, min-sum {ms_fail}");
+        assert!(both_fail <= sp_fail);
+        assert!(s.counts.sp > 0 && s.counts.sp_failed == both_fail as u64);
     }
 }

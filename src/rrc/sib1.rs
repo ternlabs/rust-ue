@@ -106,6 +106,9 @@ pub struct Cell {
     pub ra_window: u32,
     /// ra-ContentionResolutionTimer, subframes (slots at 15 kHz)
     pub ra_conres_timer: u32,
+    /// preambleTransMax and powerRampingStep (dB) of RACH-ConfigGeneric
+    /// (None: SIB1 leaves one out, though both are mandatory)
+    pub ra_ramping: Option<(u32, u8)>,
     /// n-TimingAdvanceOffset, Tc (None when SIB1 leaves it out)
     pub n_ta_offset: Option<u64>,
     /// the UL carrier and BWP for PUSCH and PUCCH, or why they are not handled
@@ -184,6 +187,16 @@ pub fn cb_preambles(v: &Val) -> Option<u8> {
     Some(group_a.map_or(cb, |a| a.min(cb)))
 }
 
+/// preambleTransMax (n3 .. n200) and powerRampingStep (dB0 .. dB6) of the
+/// initial UL BWP's RACH-ConfigGeneric (TS 38.331), for TS 38.321 §5.1.3 and
+/// §5.1.4.
+pub fn ra_ramping(v: &Val) -> Option<(u32, u8)> {
+    let g = "message.c1.systemInformationBlockType1.servingCellConfigCommon.uplinkConfigCommon.initialUplinkBWP.rach-ConfigCommon.setup.rach-ConfigGeneric";
+    let n = enum_of(v, &format!("{g}.preambleTransMax"))?.strip_prefix('n')?.parse().ok()?;
+    let d = enum_of(v, &format!("{g}.powerRampingStep"))?.strip_prefix("dB")?.parse().ok()?;
+    Some((n, d))
+}
+
 pub fn cell_from_sib1(v: &Val) -> Result<Cell, String> {
     let sc = "message.c1.systemInformationBlockType1.servingCellConfigCommon";
     let dl = format!("{sc}.downlinkConfigCommon.initialDownlinkBWP");
@@ -255,6 +268,7 @@ pub fn cell_from_sib1(v: &Val) -> Result<Cell, String> {
     let ra_conres_timer = enum_of(v, &format!("{ul}.rach-ConfigCommon.setup.ra-ContentionResolutionTimer"))
         .and_then(|e| e.trim_start_matches("sf").parse().ok())
         .unwrap_or(64);
+    let ra_ramping = ra_ramping(v);
     let n_ta_offset =
         enum_of(v, "message.c1.systemInformationBlockType1.servingCellConfigCommon.n-TimingAdvanceOffset")
             .and_then(|e| e.trim_start_matches('n').parse().ok());
@@ -278,6 +292,7 @@ pub fn cell_from_sib1(v: &Val) -> Result<Cell, String> {
         rach,
         ra_window,
         ra_conres_timer,
+        ra_ramping,
         n_ta_offset,
         ul: ul_cell,
         pucch,
@@ -337,6 +352,17 @@ mod tests {
     fn sib1_rach(leaf: Vec<(String, Val)>) -> Val {
         let path = "message.c1.systemInformationBlockType1.servingCellConfigCommon.uplinkConfigCommon.initialUplinkBWP.rach-ConfigCommon.setup";
         path.split('.').rev().fold(Val::Seq(leaf), |v, name| Val::Seq(vec![(name.into(), v)]))
+    }
+
+    #[test]
+    fn trans_max_and_ramping_step() {
+        let generic = |n: &str, d: &str| {
+            let e = |k: &str, x: &str| (k.to_string(), Val::Enum(x.into()));
+            ("rach-ConfigGeneric".to_string(), Val::Seq(vec![e("preambleTransMax", n), e("powerRampingStep", d)]))
+        };
+        assert_eq!(ra_ramping(&sib1_rach(vec![generic("n7", "dB2")])), Some((7, 2)));
+        assert_eq!(ra_ramping(&sib1_rach(vec![generic("n200", "dB0")])), Some((200, 0)));
+        assert_eq!(ra_ramping(&sib1_rach(vec![])), None);
     }
 
     #[test]

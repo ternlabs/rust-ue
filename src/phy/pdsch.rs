@@ -248,12 +248,37 @@ pub struct Soft {
     pub n: usize,
 }
 
+/// The factor from `demap`'s values to log likelihood ratios, from the
+/// DM-RS noise estimate. The estimates are y r* / beta on pilots of unit
+/// magnitude, so their noise has variance N0 / beta^2, and the difference
+/// of two neighbours (the channel nearly equal on both) has twice that:
+/// N0 = beta^2 * noise / pairs, `noise` already halved. For a bit carried
+/// at +-d on one axis, LLR = 4 d Re(y h*) / N0 at the nearest points
+/// (max-log, TS 38.211 §5.1 constellations): QPSK `demap` gives Re(y h*)
+/// with d = 1/sqrt(2); 16QAM and 64QAM give Re(y h*) / d with d =
+/// 1/sqrt(10) and 1/sqrt(42), so 4 d^2. N0 is held above 1e-4 of the
+/// mean channel power (an SNR of 40 dB), where LLRs are large enough.
+fn llr_scale(qm: usize, sig: f32, noise: f32, pairs: usize) -> Option<f32> {
+    if pairs == 0 || sig <= 0.0 {
+        return None;
+    }
+    let n0 = (BETA_DMRS * BETA_DMRS * noise / pairs as f32).max(1e-4 * sig / pairs as f32);
+    let d2 = match qm {
+        2 => return Some(4.0 * std::f32::consts::FRAC_1_SQRT_2 / n0),
+        4 => 0.1,
+        6 => 1.0 / 42.0,
+        _ => return None,
+    };
+    Some(4.0 * d2 / n0)
+}
+
 /// Descrambled LLRs of the allocation (G of them) from one slot of samples.
 pub fn receive(demod: &mut Demod, slot: &[C32], a: &Alloc) -> Option<(Vec<f32>, RxStats)> {
     let n_sc = 12 * a.n_rb;
     let k0 = a.k_ref + 12 * a.rb_start as i32;
     // channel at each DM-RS symbol, then linear in time between them
     let (mut coh, mut tot, mut sig, mut noise) = (0f32, 0f32, 0f32, 0f32);
+    let mut pairs = 0usize;
     let mut est: Vec<(usize, Vec<(usize, C32)>)> = Vec::new();
     for &l in &a.dmrs {
         let y = a.symbol(demod, slot, l, k0, n_sc)?;
@@ -270,11 +295,15 @@ pub fn receive(demod: &mut Demod, slot: &[C32], a: &Alloc) -> Option<(Vec<f32>, 
         for w in h.windows(2) {
             sig += w[0].1.norm_sqr();
             noise += (w[1].1 - w[0].1).norm_sqr() / 2.0;
+            pairs += 1;
         }
         est.push((l, h));
     }
-    // the channel on every subcarrier at each DM-RS symbol, once
-    let full: Vec<(usize, Vec<C32>)> = est.iter().map(|(l, h)| (*l, dmrs_full(h, n_sc))).collect();
+    // the channel on every subcarrier at each DM-RS symbol, once: one gain
+    // per precoding resource block group with a common phase slope
+    let rots = rotations(common_slope(&est), n_sc);
+    let crb0 = a.dmrs_rb0 + a.rb_start;
+    let full: Vec<(usize, Vec<C32>)> = est.iter().map(|(l, h)| (*l, prg_smooth(h, &rots, crb0))).collect();
     let mut llr = Vec::with_capacity(a.qm * n_sc * a.l);
     let mut hs = vec![C32::ZERO; n_sc];
     let mut data = vec![true; n_sc];
@@ -302,10 +331,15 @@ pub fn receive(demod: &mut Demod, slot: &[C32], a: &Alloc) -> Option<(Vec<f32>, 
             demap(z, w, a.qm, &mut llr);
         }
     }
-    // one pass: scale to a mean |LLR| of 1, and flip the sign where the
+    // one pass: scale to log likelihood ratios (`llr_scale`; without a noise
+    // estimate, to a mean |LLR| of 1), and flip the sign where the
     // scrambling bit is 1 (a sign-bit XOR, not a branch, so it vectorises)
     let mean = sum_abs(&llr) / llr.len().max(1) as f32;
-    let inv = if mean > 0.0 { 1.0 / mean } else { 1.0 };
+    let inv = match llr_scale(a.qm, sig, noise, pairs) {
+        Some(c) => c,
+        _ if mean > 0.0 => 1.0 / mean,
+        _ => 1.0,
+    };
     gold_words(scrambling_init(a.n_rnti, a.n_id), llr.len(), |at, c, k| {
         for (i, v) in llr[at..at + k].iter_mut().enumerate() {
             *v = f32::from_bits((*v * inv).to_bits() ^ ((c >> i & 1) << 31));
@@ -320,18 +354,67 @@ pub fn receive(demod: &mut Demod, slot: &[C32], a: &Alloc) -> Option<(Vec<f32>, 
     Some((llr, stats))
 }
 
-/// The channel on all `n_sc` subcarriers from estimates on every other
-/// one from 0 (`h[i]` at subcarrier 2i): `ssb::interp` without its search,
-/// the midpoint between two neighbours and the last one held.
-fn dmrs_full(h: &[(usize, C32)], n_sc: usize) -> Vec<C32> {
-    let mut f = Vec::with_capacity(n_sc);
-    for (i, &(_, v)) in h.iter().enumerate() {
-        f.push(v);
-        if f.len() < n_sc {
-            f.push(h.get(i + 1).map_or(v, |&(_, u)| (v + u).scale(0.5)));
+/// RBs per precoding resource block group: the UE may assume one precoder
+/// across a PRG (TS 38.214 §5.1.2.3); for DCI 1_0 P'_BWP is 2.
+const PRG_RBS: usize = 2;
+
+/// Largest phase step per subcarrier `common_slope` returns: a timing
+/// offset of about 265 ns at 30 kHz, the bound the PDCCH receiver's slope
+/// search assumes too.
+const SLOPE_MAX: f32 = 0.05;
+
+/// Phase step per subcarrier common to the allocation (a timing offset
+/// turns the channel at a constant rate over frequency), from the products
+/// of pilots one RB apart in every DM-RS symbol (neighbouring pilots, 2
+/// subcarriers apart, in a 1-RB allocation). Within SLOPE_MAX one RB turns
+/// at most 0.6 rad, far from wrapping, and the wider lag reads the slope
+/// several times more precisely than neighbours on a few RBs.
+fn common_slope(est: &[(usize, Vec<(usize, C32)>)]) -> f32 {
+    let lag = |h: &[(usize, C32)]| if h.len() > 6 { 6 } else { 1 };
+    let (mut acc, mut sc) = (C32::ZERO, 0usize);
+    for (_, h) in est {
+        let d = lag(h).min(h.len().saturating_sub(1)).max(1);
+        for (a, b) in h.iter().zip(h.iter().skip(d)) {
+            acc += b.1.mul_conj(a.1);
+            sc = b.0 - a.0;
         }
     }
+    if acc.norm_sqr() > 0.0 && sc > 0 {
+        (acc.arg() / sc as f32).clamp(-SLOPE_MAX, SLOPE_MAX)
+    } else {
+        0.0
+    }
+}
+
+/// The channel on all `n_sc` subcarriers of one DM-RS symbol from the
+/// pilot estimates `h` (`(subcarrier, estimate)`): per PRG, CRBs counted
+/// from CRB 0 with `crb0` the CRB of subcarrier 0, the mean of the pilots
+/// with the common `slope` taken out, then the slope put back on every
+/// subcarrier. A least-squares estimate per RE as noisy as the data
+/// costs about 2 dB at the decoder's limit; the PRG mean averages 12 pilots.
+fn prg_smooth(h: &[(usize, C32)], rots: &[C32], crb0: usize) -> Vec<C32> {
+    let n_sc = rots.len();
+    let rot = |k: usize| rots[k];
+    let prg = |k: usize| (crb0 + k / 12) / PRG_RBS;
+    let mut f = vec![C32::ZERO; n_sc];
+    let mut i = 0;
+    while i < h.len() {
+        let g = prg(h[i].0);
+        let j = i + h[i..].iter().take_while(|p| prg(p.0) == g).count();
+        let m = h[i..j].iter().fold(C32::ZERO, |a, p| a + p.1 * rot(p.0).conj()).scale(1.0 / (j - i) as f32);
+        let first = h[i].0 - h[i].0 % 12;
+        let end = h.get(j).map_or(n_sc, |p| p.0 - p.0 % 12);
+        for (k, v) in f.iter_mut().enumerate().take(end).skip(first) {
+            *v = m * rot(k);
+        }
+        i = j;
+    }
     f
+}
+
+/// `slope` applied to subcarriers 0..n_sc, once per slot.
+fn rotations(slope: f32, n_sc: usize) -> Vec<C32> {
+    (0..n_sc).map(|k| C32::cis(slope as f64 * k as f64)).collect()
 }
 
 /// Sum of |v| in 8 lanes, so the compiler can keep it in vector
@@ -555,7 +638,7 @@ impl CbJob {
         // the filler bits are known zeros, whatever was summed
         w.buf.clear();
         w.buf.extend_from_slice(cb);
-        w.buf[2 * z + filler.start..2 * z + filler.end].fill(100.0);
+        w.buf[2 * z + filler.start..2 * z + filler.end].fill(1e6);
         let before = w.ldpc.counts;
         let (poly, l) = self.crc;
         let ok = |c: &[u8]| crc::check(&c[..self.k_prime], poly, l);
@@ -797,7 +880,6 @@ pub fn to_bytes(bits: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::phy::ofdm::modulate_slot;
-    use crate::phy::ssb::interp;
 
     #[test]
     fn sib1_tdra_dmrs_tbs() {
@@ -1014,17 +1096,35 @@ mod tests {
         }
     }
 
-    /// Wall time of the DL-SCH chain at the test cell's full band (52 PRB,
-    /// 12 symbols, MCS 27): not a check, run with `--ignored --nocapture`.
-    /// `dmrs_full` equals `interp` on every subcarrier.
+    /// A channel that is one gain turned at a constant rate over frequency
+    /// (a timing offset) comes back on every subcarrier, odd and even, for
+    /// PRGs cut at any CRB.
     #[test]
-    fn dmrs_interp_direct_matches_search() {
-        for n_sc in [12usize, 24, 624] {
-            let h: Vec<(usize, C32)> = (0..n_sc).step_by(2).map(|k| (k, C32::new(k as f32, 1.0 - k as f32))).collect();
-            let f = dmrs_full(&h, n_sc);
-            let want: Vec<C32> = (0..n_sc).map(|k| interp(&h, k)).collect();
-            assert_eq!(f, want);
+    fn prg_smooth_keeps_a_sloped_channel() {
+        let (g, slope) = (C32::new(0.6, -0.3), 0.04f32);
+        for (n_sc, crb0) in [(36usize, 0usize), (36, 1), (624, 3)] {
+            let h: Vec<(usize, C32)> =
+                (0..n_sc).step_by(2).map(|k| (k, g * C32::cis(slope as f64 * k as f64))).collect();
+            let s = common_slope(&[(2, h.clone())]);
+            assert!((s - slope).abs() < 1e-5, "slope {s}");
+            let rots = rotations(s, n_sc);
+            let f = prg_smooth(&h, &rots, crb0);
+            for (k, v) in f.iter().enumerate() {
+                let want = g * C32::cis(slope as f64 * k as f64);
+                assert!((*v - want).abs() < 1e-4, "n_sc {n_sc} crb0 {crb0} k {k}: {v:?} vs {want:?}");
+            }
         }
+    }
+
+    /// Flat channel: each PRG reads the mean of its own pilots, and a PRG
+    /// cut short by the allocation's edge (odd `crb0`) holds one RB.
+    #[test]
+    fn prg_smooth_is_the_prg_mean() {
+        let h: Vec<(usize, C32)> = (0..36).step_by(2).map(|k| (k, C32::new((k / 12) as f32, 0.0))).collect();
+        let f = prg_smooth(&h, &rotations(0.0, 36), 1);
+        // CRBs 1 | 2 3: RB 0 alone, RBs 1 and 2 together
+        assert!(f[..12].iter().all(|v| (v.re - 0.0).abs() < 1e-6));
+        assert!(f[12..].iter().all(|v| (v.re - 1.5).abs() < 1e-6));
     }
 
     /// Where `receive` spends its time, part by part, on the same
@@ -1077,8 +1177,9 @@ mod tests {
         let h: Vec<(usize, C32)> = (0..n_sc).step_by(2).map(|k| (k, C32::new(1.0, 0.1 * k as f32))).collect();
         let t = Instant::now();
         for _ in 0..n {
+            let rots = rotations(common_slope(&[(2, h.clone())]), n_sc);
             for _ in &a.dmrs {
-                std::hint::black_box((0..n_sc).map(|k| interp(&h, k)).collect::<Vec<_>>());
+                std::hint::black_box(prg_smooth(&h, &rots, 0));
             }
         }
         let interp_us = us(t);
@@ -1109,6 +1210,8 @@ mod tests {
         );
     }
 
+    /// Wall time of the DL-SCH chain at the test cell's full band (52 PRB,
+    /// 12 symbols, MCS 27): not a check, run with `--ignored --nocapture`.
     #[test]
     #[ignore]
     fn bench_full_band() {
@@ -1254,7 +1357,7 @@ mod tests {
             for b in &bufs {
                 let t = Instant::now();
                 let mut buf = b.clone();
-                buf[2 * s2.z + filler.start..2 * s2.z + filler.end].fill(100.0);
+                buf[2 * s2.z + filler.start..2 * s2.z + filler.end].fill(1e6);
                 t_cl += t.elapsed();
                 let t = Instant::now();
                 std::hint::black_box(code.decode_with(&buf, 0, &mut sc));
@@ -1350,7 +1453,7 @@ mod tests {
                             .iter()
                             .map(|cb| {
                                 let mut b = cb.clone();
-                                b[2 * s2.z + filler.start..2 * s2.z + filler.end].fill(100.0);
+                                b[2 * s2.z + filler.start..2 * s2.z + filler.end].fill(1e6);
                                 code.decode(&b, max_iter())
                                     .map(|(c, _)| c)
                                     .filter(|c| s2.c == 1 || crc::check(&c[..s2.k_prime], CRC24B, 24))

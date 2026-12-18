@@ -1361,6 +1361,49 @@ mod tests {
         assert!(matches!(bsr, Some(UlSub::ShortBsr(2, _))), "one LCG: {bsr:?}");
     }
 
+    /// Three DRBs at once (TS 38.331 §5.3.5.6.5, TS 38.321 §5.4.3.1 and
+    /// §5.4.5): each flow takes its own DRB, a grant goes by priority across
+    /// all three, the Long BSR names every LCG that had data, and releasing
+    /// the middle DRB keeps the other two and what waits on them (invented
+    /// ports, LCIDs and LCGs).
+    #[test]
+    fn three_bearers_each_carry_their_flow() {
+        use crate::qos::tests::{default_rule, packet, rule, udp_rule};
+        let mut a = Attach::new([1; 6], vec![]);
+        let (bulk, urgent, side) = (drb(1, 4, &[1], 9, 2), drb(2, 5, &[2], 3, 1), drb(3, 6, &[3], 5, 3));
+        a.set_drbs(vec![bulk.clone(), urgent, side.clone()], no_keys).unwrap();
+        // UDP to remote port 7410 both ways, precedence 20, QFI 3
+        let side_rule = rule(3, 1, false, 1, &[0x31, 5, 0x30, 17, 0x50, 0x1c, 0xf2], &[20, 3]);
+        a.rules.apply(&[default_rule(), udp_rule(), side_rule].concat(), &[]).unwrap();
+        let (u, s, b) = (packet(17, 4000, 7000), packet(17, 4000, 7410), packet(6, 4000, 7000));
+        assert_eq!((a.ul_bearer(&u), a.ul_bearer(&s), a.ul_bearer(&b)), (Ok(1), Ok(2), Ok(0)));
+        // a little urgent data, much of the other two: the urgent goes
+        // first, the second priority takes the rest, the bulk nothing
+        for _ in 0..2 {
+            a.send_on(1, &[0x45; 500]);
+        }
+        for _ in 0..20 {
+            a.send_on(0, &[0x45; 500]);
+            a.send_on(2, &[0x45; 500]);
+        }
+        let (sdus, bsr) = fill(&mut a, 10, 4200);
+        let n = per_lcid(&sdus);
+        assert_eq!(n.keys().copied().collect::<Vec<_>>(), [5, 6], "{n:?}");
+        assert!(n[&5] >= 1000 && n[&6] >= 2500, "{n:?}");
+        assert_eq!(a.drbs[1].rlc.buffered(), 0, "the urgent DRB is empty");
+        // the LCGs with data before the TB name the BSR's fields, so the
+        // urgent one, emptied by this TB, reports 0 (§5.4.5)
+        let left = |a: &Attach, i: usize| a.drbs[i].rlc.buffered() as u32 + 2;
+        assert_eq!(bsr, Some(UlSub::LongBsr(vec![(1, 0), (2, left(&a, 0)), (3, left(&a, 2))])));
+        // the middle DRB goes: its flow takes the default DRB, the third
+        // keeps its place in the order and its queue
+        let waiting = a.drbs[2].rlc.buffered();
+        a.set_drbs(vec![bulk, side], no_keys).unwrap();
+        assert_eq!(a.drbs.iter().map(|b| b.setup.drb_id).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(a.drbs[1].rlc.buffered(), waiting);
+        assert_eq!((a.ul_bearer(&u), a.ul_bearer(&s)), (Ok(0), Ok(1)));
+    }
+
     #[test]
     fn a_small_tb_has_a_truncated_bsr_and_data() {
         let mut a = Attach::new([1; 6], vec![]);

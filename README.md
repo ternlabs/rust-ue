@@ -14,9 +14,32 @@ baseband I/Q samples with a gNB in software; no radio hardware is involved.
 - Docker Compose demo: a full 5G network on one host
 - ROS 2 demo: stock ROS 2 nodes communicate through the UE, with a check script
 
-> **Status:** v0.3.0. Verified over emulated radio with one gNB, one core
+> **Status:** v0.4.0. Verified over emulated radio with one gNB, one core
 > and one cell configuration. See
 > [Limitations](#limitations).
+
+![The Docker Compose demo: the UE registers with the 5G core, receives an IP
+address, and both ends ping each other over the emulated air interface](demo/media/rust-ue-demo.svg)
+
+```mermaid
+flowchart LR
+  subgraph UEside["UE side"]
+    ROSUE["ROS 2 nodes<br/>(ROS 2 demo)"]
+    TUN["rue0 (TUN)"]
+    UE["rust-ue"]
+  end
+  GNB["ocudu gNB"]
+  subgraph CoreSide["Core side"]
+    CORE["Open5GS 5G core"]
+    ROSCORE["ROS 2 nodes<br/>(ROS 2 demo)"]
+  end
+  ROSUE <--> TUN <--> UE
+  UE <-- "I/Q samples over ZMQ<br/>(emulated radio)" --> GNB
+  GNB <-- "NGAP, GTP-U" --> CORE
+  CORE <--> ROSCORE
+```
+
+All components run on one host; no radio hardware is required.
 
 ## Contents
 
@@ -37,12 +60,13 @@ baseband I/Q samples with a gNB in software; no radio hardware is involved.
 |---|---|
 | Cell search | PSS/SSS detection, PBCH and MIB decoding, frame timing tracked on every SSB |
 | System information | SIB1 over PDCCH/PDSCH, decoded by an ASN.1 unaligned-PER decoder driven by the TS 38.331 module |
-| Random access | Random contention-based preamble selection, RAR with backoff, Msg3, contention resolution with its timer |
+| Random access | Random contention-based preamble selection, RAR with backoff, preamble counter and optional power ramping (TS 38.321 §5.1), Msg3, contention resolution with its timer |
 | RRC | RRCSetup, RRCSetupComplete, RRCReconfiguration, AS security mode, SRB2 |
 | NAS | Registration, 5G-AKA with MILENAGE, NAS security mode, PDU session establishment, mobility registration update with the kept 5G-GUTI, network-requested PDU session modification, QoS rules that choose the bearer of each uplink packet |
 | Security | NEA2 ciphering and NIA2 integrity (AES-based, implemented in-tree) |
 | User plane | Several DRBs with different QoS: PDCP, RLC AM (reordering, status reports), MAC with logical channel prioritization, BSR and scheduling requests |
 | Link adaptation | CQI from CSI-RS, downlink HARQ with soft combining, UCI on PUSCH, timing advance |
+| Downlink decoding | PDSCH channel estimate per precoding resource block group; LDPC offset min-sum, with a sum-product retry for small low-rate blocks |
 | Robustness | Radio link monitoring; after link loss the UE rejoins with its 5G-GUTI and security context, keeping its PDU session (`--recover`), or attaches afresh (`--recover-fresh`) |
 | Host integration | TUN interface, so standard tools (ping, iperf3) carry traffic through the UE |
 
@@ -93,6 +117,9 @@ demo/ros2-check.sh    # builds, starts, checks, stops; KEEP=1 leaves it running
 The script reports five verdicts: attach, uplink messages, downlink messages,
 image rate at the core, and the byte count on the UE's TUN interface, which
 shows that the traffic went over the UE rather than the Docker network.
+
+![The ROS 2 check: five verdicts pass, then both listeners show messages
+received across the UE](demo/media/rust-ue-ros2.svg)
 
 ## Running a UE
 
@@ -174,8 +201,9 @@ repository.
   15 kHz SCS). Other gNBs, cores and cell settings are untested.
 - **No mobility.** Single cell; no handover or cell reselection.
 - **Partial features.** DRB integrity protection and Long BSR are covered by
-  unit tests only. Several DRBs are tested with two: a default one and one
-  added by a PDU session modification. A small flow on its own DRB keeps its
+  unit tests only. Several DRBs are tested live with two: a default one
+  and one added by a PDU session modification; three at once are covered by
+  a unit test only. A small flow on its own DRB keeps its
   low delay on a full uplink with equal priorities; different uplink
   priorities are not tested live. All DRBs use RLC AM; RLC UM and SDAP
   headers are not supported, and a DRB's PDCP or RLC settings cannot change
@@ -184,7 +212,10 @@ repository.
 - **Weak signal.** At a downlink SNR of about -5 dB and below, a UE that has
   lost its link mostly cannot decode the random access response, and stays
   off the cell until the signal improves.
-- **Random access.** No preambleTransMax limit, no power ramping, one SSB.
+- **Random access.** One SSB. The preamble counter, power ramping and the
+  Random Access problem follow TS 38.321 §5.1, but the UE never stops
+  sending preambles with `--recover` (the problem is only logged as
+  `ra_problem`), and ramping is off unless `--prach-ramp-max-db` is given.
   After a lost contention resolution the UE starts a new RRC connection
   attempt, so T300 restarts rather than running across the retries.
 - **Scheduling requests.** After sr-TransMax unanswered requests the UE goes

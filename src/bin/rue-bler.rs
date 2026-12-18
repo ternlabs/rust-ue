@@ -56,7 +56,7 @@ impl Rng {
 }
 
 /// QPSK bits (38.211 §5.1.3) through AWGN, LLRs of the known-channel
-/// receiver (positive = 0), scaled to mean magnitude 1 like `receive`.
+/// receiver (positive = 0), true log likelihood ratios like `receive`'s.
 fn genie_llr(rng: &mut Rng, bits: &[u8], var: f64) -> Vec<f32> {
     let a = std::f32::consts::FRAC_1_SQRT_2;
     let mut llr: Vec<f32> = bits
@@ -66,8 +66,9 @@ fn genie_llr(rng: &mut Rng, bits: &[u8], var: f64) -> Vec<f32> {
             [a * (1.0 - 2.0 * b[0] as f32) + n.re, a * (1.0 - 2.0 * b[1] as f32) + n.im]
         })
         .collect();
-    let mean = llr.iter().map(|v| v.abs()).sum::<f32>() / llr.len() as f32;
-    llr.iter_mut().for_each(|v| *v /= mean);
+    // LLR = 4 a y / N0 (`var` = N0)
+    let c = 4.0 * a / var as f32;
+    llr.iter_mut().for_each(|v| *v *= c);
     llr
 }
 
